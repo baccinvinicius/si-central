@@ -107,7 +107,7 @@ const CLIENT_FIELDS: Record<string, number> = {
   services: 600, audience: 2000, pains: 2000, objections: 2000, differentials: 2000, proofs: 2000, restrictions: 2000,
   notes: 4000, status: 10, start_date: 10, end_date: 10,
 };
-const NUMERIC_FIELDS = ["monthly_fee", "avg_ticket"];
+const NUMERIC_FIELDS = ["monthly_fee", "avg_ticket", "cost_ceiling"];
 const COMP_FIELDS: Record<string, number> = { name: 160, kind: 12, website: 300, instagram: 120, facebook_page: 300, domain: 200, notes: 2000 };
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -245,6 +245,60 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     return fail(405, "Método não permitido");
   }
 
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/ads$/);
+  if (mm && m === "GET") {
+    const clientId = mm[1];
+    const owner = await env.DB.prepare(`SELECT id FROM clients WHERE id = ? AND agency_id = ?${scope}`).bind(clientId, u.agency_id, ...scopeArgs).first();
+    if (!owner) return fail(404, "Cliente não encontrado");
+    const platform = url.searchParams.get("platform") === "google" ? "google" : "meta";
+    const [ads, daily, sync] = await Promise.all([
+      env.DB.prepare("SELECT external_id AS id, name, campaign, status, created_time, spend, impressions, clicks, results, result_type, cost_per_result, creative_id FROM ads WHERE client_id = ? AND agency_id = ? AND platform = ? ORDER BY spend DESC").bind(clientId, u.agency_id, platform).all(),
+      env.DB.prepare("SELECT date, spend, impressions, clicks FROM ad_daily WHERE client_id = ? AND agency_id = ? AND platform = ? ORDER BY date").bind(clientId, u.agency_id, platform).all(),
+      env.DB.prepare("SELECT at, ads_count FROM sync_log WHERE client_id = ? AND agency_id = ? AND platform = ? ORDER BY id DESC LIMIT 1").bind(clientId, u.agency_id, platform).first(),
+    ]);
+    return json({ plataforma: platform, anuncios: ads.results, diario: daily.results, sincronizado: sync ?? null });
+  }
+
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/ingest$/);
+  if (mm && m === "POST") {
+    if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
+    const clientId = mm[1];
+    const owner = await env.DB.prepare("SELECT id FROM clients WHERE id = ? AND agency_id = ?").bind(clientId, u.agency_id).first();
+    if (!owner) return fail(404, "Cliente não encontrado");
+    const body = (await req.json()) as any;
+    const platform = body?.platform;
+    if (platform !== "meta" && platform !== "google") return fail(400, "Plataforma inválida");
+    const ads: any[] = Array.isArray(body.ads) ? body.ads : [];
+    const daily: any[] = Array.isArray(body.daily) ? body.daily : [];
+    if (ads.length > 3000 || daily.length > 1500) return fail(400, "Lote grande demais");
+    const str = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
+    const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
+    const numOrNull = (v: unknown) => (v === null || v === undefined || v === "" ? null : num(v));
+    const stmts: D1PreparedStatement[] = [];
+    for (const a of ads) {
+      const id = str(String(a?.id ?? ""), 40); const name = str(a?.name, 300);
+      if (!id || !name || !/^[0-9A-Za-z_-]+$/.test(id)) return fail(400, "Anúncio inválido no lote");
+      stmts.push(env.DB.prepare(`INSERT INTO ads (client_id, agency_id, platform, external_id, name, campaign, status, created_time, spend, impressions, clicks, results, result_type, cost_per_result, creative_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT (client_id, platform, external_id) DO UPDATE SET name=excluded.name, campaign=excluded.campaign, status=excluded.status, created_time=excluded.created_time,
+          spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, results=excluded.results, result_type=excluded.result_type,
+          cost_per_result=excluded.cost_per_result, creative_id=excluded.creative_id, updated_at=datetime('now')`)
+        .bind(clientId, u.agency_id, platform, id, name, str(a.campaign, 300), str(a.status, 30), str(a.created_time, 30), num(a.spend), Math.round(num(a.impressions)), Math.round(num(a.clicks)),
+          numOrNull(a.results), str(a.result_type, 80), numOrNull(a.cost_per_result), str(String(a.creative_id ?? ""), 40)));
+    }
+    for (const d of daily) {
+      const date = str(d?.date, 10);
+      if (!date || !DATE_RE.test(date)) return fail(400, "Data inválida no lote");
+      stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks`)
+        .bind(clientId, u.agency_id, platform, date, num(d.spend), Math.round(num(d.impressions)), Math.round(num(d.clicks))));
+    }
+    stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?,?,?,?)").bind(clientId, u.agency_id, platform, ads.length));
+    for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+    await audit(env, req, u, email, "sincronizar", "anuncios", clientId, { plataforma: platform, anuncios: ads.length, dias: daily.length });
+    return json({ ok: true, anuncios: ads.length, dias: daily.length });
+  }
+
   if (p === "/api/audit" && m === "GET") {
     if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
     const r = await env.DB.prepare("SELECT user_email, action, entity, entity_id, detail, ip, country, at FROM audit_log WHERE agency_id = ? ORDER BY id DESC LIMIT 200").bind(u.agency_id).all();
@@ -270,7 +324,7 @@ export default {
           return await api(req, env, user, email);
         } catch (e: any) {
           if (e instanceof SyntaxError) return fail(400, "Dados inválidos");
-          if (e?.message?.startsWith("Campo") || e?.message?.startsWith("Número") || e?.message?.startsWith("Data") || e?.message?.includes("inválid")) return fail(400, e.message);
+          if (e?.message?.startsWith("Campo") || e?.message?.startsWith("Situa") || e?.message?.startsWith("Tipo") || e?.message?.startsWith("Número") || e?.message?.startsWith("Data") || e?.message?.includes("inválid")) return fail(400, e.message);
           throw e;
         }
       }

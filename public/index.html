@@ -4,36 +4,29 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#000000">
 <title>Central SI Digital</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Poppins:wght@200;300;400;500;600&display=swap">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<header class="top">
-  <div class="brand"><span class="dot"></span>Central SI Digital</div>
-  <div class="who" id="who"></div>
-</header>
-<main class="wrap">
-  <aside class="side">
-    <div class="side-head">
-      <h1>Clientes</h1>
-      <button class="btn primary" id="novo">Novo cliente</button>
-    </div>
-    <div class="filters" role="tablist">
-      <button class="chip on" data-f="">Todos</button>
-      <button class="chip" data-f="ativo">Ativos</button>
-      <button class="chip" data-f="pausado">Pausados</button>
-      <button class="chip" data-f="encerrado">Encerrados</button>
-    </div>
-    <input class="search" id="busca" placeholder="Buscar cliente" autocomplete="off">
-    <ul class="list" id="lista"></ul>
-  </aside>
-  <section class="main" id="painel">
-    <div class="empty">Escolha um cliente na lista ou cadastre um novo.</div>
-  </section>
-</main>
-<div class="toast" id="toast" hidden></div>
+<canvas id="cosmos" aria-hidden="true"></canvas>
+<div class="shell">
+  <nav class="rail" aria-label="Clientes">
+    <a class="mark" href="#/" aria-label="Central SI Digital, início">
+      <span class="mark-sun"></span>
+      <span class="mark-name">SI Digital<small>central de operação</small></span>
+    </a>
+    <input class="rail-search" id="busca" type="search" placeholder="Buscar cliente" autocomplete="off" aria-label="Buscar cliente">
+    <ul class="rail-list" id="lista"></ul>
+    <button class="rail-new" id="novo" type="button">Cadastrar cliente</button>
+    <div class="rail-who" id="who"></div>
+  </nav>
+  <main class="stage" id="stage" tabindex="-1"></main>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/cosmos.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>
