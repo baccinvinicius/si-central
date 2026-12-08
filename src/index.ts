@@ -581,6 +581,8 @@ Regras:
 - Considere que resultado é a conversão principal da conta (conversa iniciada, cadastro ou conversão do Google).
 - Nunca recomende Público Advantage+ nem ligar recursos de IA do Meta nos anúncios. Públicos e idades são definidos manualmente.
 - Não aplique nada: as recomendações são para o gestor executar manualmente.
+- Item com investimento zero não consome verba. Ativo com investimento zero é "ativo sem entrega": cite numa linha própria dentro de O que fazer agora, nunca em consumindo verba.
+- Compare custo por resultado só entre itens com o mesmo tipo de resultado e com pelo menos 3 resultados; com menos que isso, diga que ainda é cedo.
 Formato obrigatório, com estes quatro títulos iniciados por "## ":
 ## Leitura rápida
 (2 a 3 frases com o quadro geral)
