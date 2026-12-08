@@ -179,3 +179,10 @@ label select option{background:#000}
   .form section{grid-template-columns:1fr}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+.integ{padding:26px 0;border-bottom:1px solid var(--line);display:grid;grid-template-columns:200px minmax(0,1fr);gap:10px 32px}
+.integ h2{font-family:var(--serif);font-weight:400;font-size:24px;margin:0;grid-row:span 4}
+.integ p{margin:0;color:var(--mute,rgba(240,235,232,.62))}
+.integ .integ-st{color:var(--ink)}
+.integ-acts{display:flex;gap:10px;flex-wrap:wrap}
+.integ-code{width:100%;min-height:220px;background:rgba(0,22,57,.35);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:12px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace}
+@media (max-width:760px){.integ{grid-template-columns:1fr}.integ h2{grid-row:auto}}

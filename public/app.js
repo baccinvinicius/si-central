@@ -463,7 +463,34 @@ function drawFicha(view) {
   } },
     SECOES.map(([t, fields]) => el("section", {}, el("h2", {}, t), el("div", { class: "grid" }, fields.map(field)))),
     el("div", { class: "form-acts" }, el("button", { class: "btn", type: "submit" }, novo ? "Cadastrar cliente" : "Salvar ficha")));
+  if (!novo) view.append(googleLink(c));
   view.append(form);
+}
+
+// Conexão do Google Ads: a chave vem dentro do script e vai direto para a área de transferência
+function googleLink(c) {
+  const status = el("p", { class: "integ-st" }, "Verificando conexão…");
+  const box = el("textarea", { class: "integ-code", readonly: true, hidden: true, spellcheck: "false", "aria-label": "Script do Google Ads" });
+  const show = el("button", { class: "btn ghost", type: "button", hidden: true, onclick: () => { box.hidden = !box.hidden; show.textContent = box.hidden ? "Mostrar script" : "Esconder script"; } }, "Mostrar script");
+  const gen = el("button", { class: "btn", type: "button", onclick: async () => {
+    if (gen.dataset.ok && !gen.dataset.confirm) { gen.dataset.confirm = "1"; gen.textContent = "Gerar nova chave? A antiga para de funcionar"; return; }
+    try {
+      const r = await api(`/api/clients/${c.id}/integrations/google`, { method: "POST", body: "{}" });
+      box.value = r.script; show.hidden = false; delete gen.dataset.confirm; gen.textContent = "Gerar nova chave";
+      try { await navigator.clipboard.writeText(r.script); toast("Script copiado. Cole no Google Ads."); }
+      catch { box.hidden = false; box.select(); toast("Copie o script selecionado."); }
+      status.textContent = "Chave nova gerada. Aguardando o primeiro envio do Google Ads.";
+    } catch (e) { toast(e.message); }
+  } }, "Gerar e copiar script");
+  api(`/api/clients/${c.id}/integrations/google`).then((r) => {
+    if (!r.conectado) { status.textContent = "Ainda não conectado."; return; }
+    gen.dataset.ok = "1"; gen.textContent = "Gerar nova chave";
+    status.textContent = r.last_used ? `Conectado${r.account ? `, conta ${r.account}` : ""}. Último envio em ${dataBR(r.last_used)} às ${r.last_used.slice(11, 16)} (UTC).` : "Chave gerada. Aguardando o primeiro envio do Google Ads.";
+  }).catch(() => { status.textContent = "Não foi possível ver a conexão."; });
+  return el("section", { class: "integ" },
+    el("h2", {}, "Google Ads"),
+    el("p", { class: "integ-how" }, "No Google Ads: Ferramentas, Ações em massa, Scripts. Crie um script, cole, autorize e programe para rodar diariamente."),
+    status, el("div", { class: "integ-acts" }, gen, show), box);
 }
 
 // ---------- Início ----------
