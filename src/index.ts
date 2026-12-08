@@ -11,6 +11,7 @@ export interface Env {
   BOOTSTRAP_ADMIN: string;    // e-mail do administrador geral
   META_TOKEN?: string;        // token de usuário do sistema do Meta (só leitura), guardado como segredo
   MEDIA?: R2Bucket;           // miniaturas e vídeos guardados
+  AI?: Ai;                    // Workers AI: leitura dos números e roteiros
 }
 
 type Role = "admin_geral" | "admin_agencia" | "equipe" | "cliente";
@@ -485,6 +486,81 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     return fail(405, "Método não permitido");
   }
 
+  // Leitura dos números por IA: recebe o recorte que está na tela e devolve o diagnóstico
+  if (p === "/api/insight" && m === "POST") {
+    const raw = await req.text();
+    if (raw.length > 60000) return fail(400, "Recorte grande demais para analisar");
+    const b = JSON.parse(raw) as any;
+    const contexto = String(b?.contexto || "").slice(0, 300);
+    let ficha = "";
+    if (b?.cliente && /^[0-9a-f-]{36}$/.test(b.cliente)) {
+      const c = await env.DB.prepare(`SELECT name, segment, city, state, avg_ticket, cost_ceiling, audience, differentials, services FROM clients WHERE id = ? AND agency_id = ?${scope}`).bind(b.cliente, u.agency_id, ...scopeArgs).first<any>();
+      if (!c) return fail(404, "Cliente não encontrado");
+      ficha = `Cliente: ${c.name}. Nicho: ${c.segment || "não informado"}. Cidade: ${[c.city, c.state].filter(Boolean).join("/") || "não informada"}. Ticket médio: ${c.avg_ticket ?? "não informado"}. Teto de custo por resultado: ${c.cost_ceiling ?? "não definido"}. Público: ${c.audience || "não informado"}. Diferenciais: ${c.differentials || "não informados"}.`;
+    }
+    try {
+      const texto = await pensar(env, INSIGHT_SYS, `${ficha}\nTela analisada: ${contexto}\nPeríodo: ${b?.periodo || "não informado"}\nDados (JSON):\n${JSON.stringify(b?.dados ?? {}).slice(0, 50000)}`, 1100);
+      await audit(env, req, u, email, "insight", "ia", b?.cliente || null, { contexto });
+      return json({ texto });
+    } catch (e: any) { return fail(502, String(e?.message || "A análise não respondeu").slice(0, 200)); }
+  }
+
+  // Criativos do mercado: lista, pedidos de relatório, carga e roteiro
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/market(?:\/(request|import|script))?$/);
+  if (mm) {
+    const clientId = mm[1], sub = mm[2];
+    const cli = await env.DB.prepare(`SELECT id, name, segment, city, state, audience, pains, objections, differentials, proofs, restrictions FROM clients WHERE id = ? AND agency_id = ?${scope}`).bind(clientId, u.agency_id, ...scopeArgs).first<any>();
+    if (!cli) return fail(404, "Cliente não encontrado");
+    if (!sub && m === "GET") {
+      const [ads, jobs] = await Promise.all([
+        env.DB.prepare(`SELECT a.*, c.name competitor_name, c.kind competitor_kind FROM market_ads a LEFT JOIN competitors c ON c.id = a.competitor_id WHERE a.client_id = ? ORDER BY a.score DESC LIMIT 400`).bind(clientId).all(),
+        env.DB.prepare("SELECT id, competitor_id, status, requested_at, done_at, note FROM market_jobs WHERE client_id = ? ORDER BY id DESC LIMIT 20").bind(clientId).all(),
+      ]);
+      return json({ anuncios: ads.results, pedidos: jobs.results });
+    }
+    if (sub === "request" && m === "POST") {
+      if (!canWrite(u)) return fail(403, "Sem permissão");
+      const b = (await req.json()) as any;
+      const comp = b?.competitor_id && /^[0-9a-f-]{36}$/.test(b.competitor_id) ? b.competitor_id : null;
+      const open = await env.DB.prepare("SELECT id FROM market_jobs WHERE client_id = ? AND status IN ('pendente','processando') AND COALESCE(competitor_id,'') = COALESCE(?,'')").bind(clientId, comp).first();
+      if (open) return json({ ok: true, fila: true });
+      await env.DB.prepare("INSERT INTO market_jobs (client_id, agency_id, competitor_id, requested_by) VALUES (?, ?, ?, ?)").bind(clientId, u.agency_id, comp, email).run();
+      await audit(env, req, u, email, "pedir_relatorio", "mercado", clientId, { concorrente: comp });
+      return json({ ok: true });
+    }
+    if (sub === "import" && m === "POST") {
+      if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
+      const b = (await req.json()) as any;
+      const ads: any[] = Array.isArray(b?.ads) ? b.ads.slice(0, 600) : [];
+      const s = (v: unknown, n: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, n) : null);
+      const stmts = ads.filter((a) => a && ID_RE.test(String(a.ad_id || ""))).map((a) => env.DB.prepare(`INSERT INTO market_ads (client_id, agency_id, source, ad_id, competitor_id, page_name, page_id, body, title, link, snapshot_url, media_url, media_type, started, last_seen, days_running, active, platforms, variations, goal, score, hook, analysis)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT (client_id, source, ad_id) DO UPDATE SET competitor_id=COALESCE(excluded.competitor_id, market_ads.competitor_id), page_name=excluded.page_name, body=excluded.body, title=excluded.title, link=excluded.link,
+          snapshot_url=excluded.snapshot_url, media_url=COALESCE(excluded.media_url, market_ads.media_url), media_type=COALESCE(excluded.media_type, market_ads.media_type), last_seen=excluded.last_seen, days_running=excluded.days_running,
+          active=excluded.active, platforms=excluded.platforms, variations=excluded.variations, goal=COALESCE(excluded.goal, market_ads.goal), score=excluded.score, hook=COALESCE(excluded.hook, market_ads.hook), analysis=COALESCE(excluded.analysis, market_ads.analysis), fetched_at=datetime('now')`)
+        .bind(clientId, u.agency_id, a.source === "google" ? "google" : "meta", String(a.ad_id), s(a.competitor_id, 36), s(a.page_name, 200), s(a.page_id, 40), s(a.body, 3000), s(a.title, 300), s(a.link, 500), s(a.snapshot_url, 500), s(a.media_url, 1000), s(a.media_type, 20),
+          s(a.started, 10), s(a.last_seen, 10), Math.max(0, Math.round(Number(a.days_running) || 0)), a.active ? 1 : 0, s(a.platforms, 200), Math.max(1, Math.round(Number(a.variations) || 1)), s(a.goal, 40), Number(a.score) || 0, s(a.hook, 500), s(a.analysis, 4000)));
+      const jobs: number[] = Array.isArray(b?.jobs) ? b.jobs.filter((x: any) => Number.isInteger(x)) : [];
+      for (const j of jobs) stmts.push(env.DB.prepare("UPDATE market_jobs SET status = 'pronto', done_at = datetime('now'), note = ? WHERE id = ? AND client_id = ?").bind(s(b.note, 300), j, clientId));
+      for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+      await audit(env, req, u, email, "importar", "mercado", clientId, { anuncios: ads.length });
+      return json({ ok: true, anuncios: ads.length });
+    }
+    if (sub === "script" && m === "POST") {
+      const b = (await req.json()) as any;
+      const ad = await env.DB.prepare("SELECT page_name, body, title, hook, analysis, media_type, days_running, goal FROM market_ads WHERE client_id = ? AND ad_id = ?").bind(clientId, String(b?.ad_id || "")).first<any>();
+      if (!ad) return fail(404, "Criativo não encontrado");
+      const ficha = `Cliente: ${cli.name}. Nicho: ${cli.segment || ""}. Cidade: ${[cli.city, cli.state].filter(Boolean).join("/")}. Público: ${cli.audience || ""}. Dores: ${cli.pains || ""}. Objeções: ${cli.objections || ""}. Diferenciais: ${cli.differentials || ""}. Provas: ${cli.proofs || ""}. O que não pode ser dito: ${cli.restrictions || ""}.`;
+      const ref = `Anúncio de referência (${ad.page_name}, ${ad.days_running} dias no ar, ${ad.media_type || "formato não informado"}). Texto: ${ad.body || ""} ${ad.title || ""}. Gancho identificado: ${ad.hook || ""}. Engenharia reversa: ${ad.analysis || ""}.`;
+      try {
+        const texto = await pensar(env, ROTEIRO_SYS, `${ficha}\n${ref}\nPedido extra: ${String(b?.pedido || "").slice(0, 300)}`, 1400);
+        await audit(env, req, u, email, "roteiro", "mercado", clientId, { anuncio: b?.ad_id });
+        return json({ texto });
+      } catch (e: any) { return fail(502, String(e?.message || "O roteiro não saiu").slice(0, 200)); }
+    }
+    return fail(405, "Método não permitido");
+  }
+
   if (p === "/api/audit" && m === "GET") {
     if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
     const r = await env.DB.prepare("SELECT user_email, action, entity, entity_id, detail, ip, country, at FROM audit_log WHERE agency_id = ? ORDER BY id DESC LIMIT 200").bind(u.agency_id).all();
@@ -492,6 +568,45 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
   }
 
   return fail(404, "Rota não encontrada");
+}
+
+
+// ---------- IA (Workers AI) ----------
+const MODELO = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const INSIGHT_SYS = `Você é o gestor de tráfego sênior da SI Digital, agência de performance. Analisa números reais de Meta Ads e Google Ads de um cliente e diz o que fazer.
+Regras:
+- Português do Brasil, direto, frases curtas, tom de quem decide. Nada de travessão como separador.
+- Use só os dados enviados. Não invente número, meta ou benchmark. Se faltar dado para concluir, diga qual dado falta.
+- Cite nomes e números exatos dos itens (campanha, conjunto, anúncio, público, palavra) quando apontar algo.
+- Considere que resultado é a conversão principal da conta (conversa iniciada, cadastro ou conversão do Google).
+- Nunca recomende Público Advantage+ nem ligar recursos de IA do Meta nos anúncios. Públicos e idades são definidos manualmente.
+- Não aplique nada: as recomendações são para o gestor executar manualmente.
+Formato obrigatório, com estes quatro títulos iniciados por "## ":
+## Leitura rápida
+(2 a 3 frases com o quadro geral)
+## O que está funcionando
+- itens
+## O que está consumindo verba sem retorno
+- itens
+## O que fazer agora
+- ações concretas, em ordem de impacto, com o número que justifica cada uma`;
+const ROTEIRO_SYS = `Você é diretor de criação de performance da SI Digital. Recebe um anúncio validado do mercado (rodando há muitos dias) e a ficha de um cliente, e escreve um roteiro de vídeo novo para o cliente usando a mesma estrutura que fez o anúncio de referência funcionar, sem copiar frases nem marca do concorrente.
+Regras: português do Brasil, linguagem simples e falada, nada de frase de efeito vazia, nada de travessão como separador, respeitar o que não pode ser dito. Vídeo vertical de 30 a 45 segundos.
+Formato obrigatório com títulos "## ":
+## Por que a referência funciona
+- gancho, promessa, prova, chamada
+## Roteiro
+Cena por cena, cada uma com tempo, o que aparece na tela, a fala e o texto na tela.
+## Três ganchos alternativos
+- três aberturas diferentes para testar
+## Legenda do anúncio
+texto curto com chamada para ação`;
+async function pensar(env: Env, sys: string, user: string, max: number): Promise<string> {
+  if (!env.AI) throw new Error("Análise por IA indisponível nesta central");
+  const r: any = await env.AI.run(MODELO as any, { messages: [{ role: "system", content: sys }, { role: "user", content: user }], max_tokens: max, temperature: 0.3 } as any);
+  const t = String(r?.response || "").trim();
+  if (!t) throw new Error("A análise voltou vazia. Tente de novo.");
+  return t.replace(/\s+—\s+/g, ". ").replace(/—/g, ",");
 }
 
 // ---------- Importação em lote ----------
@@ -524,6 +639,14 @@ async function importBundle(env: Env, clientId: string, agencyId: string, platfo
     for (let i = 0; i < list.length; i += 1500) stmts.push(env.DB.prepare(st).bind(clientId, agencyId, platform, level, JSON.stringify(list.slice(i, i + 1500))));
   }
   if (Array.isArray(b.dims)) { stmts.push(...dimStatements(env, clientId, agencyId, platform, b.dims)); ns += b.dims.length; }
+  // status: { campaign|adset|ad: [[id, status], ...] } atualiza só a situação de veiculação
+  for (const level of ["campaign", "adset", "ad"]) {
+    const list = b.status?.[level];
+    if (!Array.isArray(list)) continue;
+    ne += list.length;
+    for (let i = 0; i < list.length; i += 500) stmts.push(env.DB.prepare(`UPDATE entities SET status = (SELECT json_extract(j.value,'$[1]') FROM json_each(?1) j WHERE json_extract(j.value,'$[0]') = entities.external_id), updated_at = datetime('now')
+      WHERE client_id = ?2 AND platform = ?3 AND level = ?4 AND external_id IN (SELECT json_extract(value,'$[0]') FROM json_each(?1))`).bind(JSON.stringify(list.slice(i, i + 500)), clientId, platform, level));
+  }
   stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?, ?, ?, ?)").bind(clientId, agencyId, platform, ns));
   await env.DB.batch(stmts);
   return { entidades: ne, linhas: ns };
@@ -774,6 +897,25 @@ async function serveThumb(env: Env, u: User, clientId: string, platform: string,
   return send(buf, type);
 }
 
+// Mídia dos criativos do mercado: baixada uma vez da Biblioteca de Anúncios e guardada no R2
+async function serveMarket(env: Env, u: User, clientId: string, source: string, adId: string): Promise<Response> {
+  const row = await env.DB.prepare(`SELECT a.media_url, a.media_type FROM market_ads a JOIN clients c ON c.id = a.client_id WHERE a.client_id = ? AND a.source = ? AND a.ad_id = ? AND c.agency_id = ?${u.role === "cliente" ? " AND c.id = ?" : ""}`)
+    .bind(clientId, source, adId, u.agency_id, ...(u.role === "cliente" ? [u.client_id] : [])).first<{ media_url: string | null; media_type: string | null }>();
+  if (!row) return new Response(null, { status: 404 });
+  const objKey = `mkt/${clientId}/${source}/${adId}`;
+  const send = (body: ReadableStream | ArrayBuffer, type: string) => { const r = withHeaders(new Response(body, { headers: { "Content-Type": type } })); r.headers.set("Cache-Control", "private, max-age=604800"); return r; };
+  const cached = env.MEDIA ? await env.MEDIA.get(objKey) : null;
+  if (cached) return send(cached.body, cached.httpMetadata?.contentType || "image/jpeg");
+  if (!row.media_url || !/^https:\/\/[a-z0-9.-]+\.(fbcdn\.net|facebook\.com|cdninstagram\.com|googleusercontent\.com|ytimg\.com)\//i.test(row.media_url)) return new Response(null, { status: 404 });
+  const r = await fetch(row.media_url);
+  const type = r.headers.get("Content-Type") || "";
+  if (!r.ok || !(type.startsWith("image/") || type.startsWith("video/"))) return new Response(null, { status: 404 });
+  const buf = await r.arrayBuffer();
+  if (buf.byteLength > 25_000_000) return new Response(null, { status: 404 });
+  if (env.MEDIA) await env.MEDIA.put(objKey, buf, { httpMetadata: { contentType: type } });
+  return send(buf, type);
+}
+
 // Agendamento diário: atualiza os últimos 3 dias do Meta de cada cliente com conta cadastrada
 async function dailyMeta(env: Env) {
   if (!env.META_TOKEN) return;
@@ -786,8 +928,23 @@ async function dailyMeta(env: Env) {
   }
 }
 
+// A cada 5 minutos: atualiza hoje e ontem de 2 contas por vez (as que estão há mais tempo sem atualizar).
+// A estrutura (status, nomes, miniaturas) só na primeira passada de cada hora, para caber no limite do plano gratuito.
+async function quickMeta(env: Env, ev: ScheduledController) {
+  if (!env.META_TOKEN) return;
+  const now = new Date(ev.scheduledTime - 3 * 3600000);
+  const until = now.toISOString().slice(0, 10), since = new Date(Date.parse(until) - 86400000).toISOString().slice(0, 10);
+  const list = await env.DB.prepare(`SELECT c.id, c.agency_id, c.meta_ad_account, (SELECT MAX(at) FROM sync_log s WHERE s.client_id = c.id AND s.platform = 'meta') last
+    FROM clients c WHERE c.status = 'ativo' AND c.meta_ad_account IS NOT NULL AND c.meta_ad_account != '' ORDER BY last IS NOT NULL, last LIMIT 2`).all<{ id: string; agency_id: string; meta_ad_account: string }>();
+  const ents = new Date(ev.scheduledTime).getUTCMinutes() < 15;
+  for (const c of list.results) {
+    try { await syncMeta(env, c.id, c.agency_id, c.meta_ad_account, since, until, ents, true); }
+    catch (e) { console.error("sync rápido meta", c.id, e); }
+  }
+}
+
 export default {
-  async scheduled(_ev: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(dailyMeta(env)); },
+  async scheduled(ev: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(ev.cron === "0 7 * * *" ? dailyMeta(env) : quickMeta(env, ev)); },
   async fetch(req: Request, env: Env): Promise<Response> {
     try {
       const hook = new URL(req.url).pathname.match(/^\/hook\/google\/([0-9a-f-]{36})(\/code)?$/);
@@ -805,6 +962,8 @@ export default {
       const url = new URL(req.url);
       const media = url.pathname.match(/^\/media\/([0-9a-f-]{36})\/(meta|google)\/([0-9A-Za-z_:-]{1,120})$/);
       if (media && req.method === "GET") return await serveThumb(env, user, media[1], media[2], media[3]);
+      const mkt = url.pathname.match(/^\/mkt\/([0-9a-f-]{36})\/(meta|google)\/([0-9A-Za-z_-]{1,60})$/);
+      if (mkt && req.method === "GET") return await serveMarket(env, user, mkt[1], mkt[2], mkt[3]);
       if (url.pathname.startsWith("/api/")) {
         try {
           return await api(req, env, user, email);

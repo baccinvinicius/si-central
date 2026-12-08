@@ -16,7 +16,8 @@
   "r2_buckets": [
     { "binding": "MEDIA", "bucket_name": "si-central-media" }
   ],
-  "triggers": { "crons": ["0 7 * * *"] },
+  "ai": { "binding": "AI" },
+  "triggers": { "crons": ["*/5 * * * *", "0 7 * * *"] },
   "vars": {
     "ACCESS_TEAM_DOMAIN": "cold-sound-63ff.cloudflareaccess.com",
     "ACCESS_AUD": "1c710055ab724cc3982fceb3ad609ebfd232e96f4c1035c5deb232f6042908f4",

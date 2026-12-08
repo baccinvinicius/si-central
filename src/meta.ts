@@ -39,7 +39,7 @@ function creativeText(c: any): string | null {
 
 const sumActions = (list: any[] | undefined) => (list || []).filter((a) => RESULT_ACTIONS.includes(a.action_type)).reduce((t, a) => t + Number(a.value || 0), 0);
 
-export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string, account: string, since: string, until: string, withEntities: boolean) {
+export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string, account: string, since: string, until: string, withEntities: boolean, light = false) {
   const act = `act_${account.replace(/^act_/, "").replace(/\D/g, "")}`;
   const stmts: D1PreparedStatement[] = [];
   const ent = `INSERT INTO entities (client_id, agency_id, platform, level, external_id, parent_id, name, status, kind, url, thumb, creative_key, body, created_time)
@@ -99,7 +99,7 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
     ["placement", "publisher_platform,platform_position", (r) => [`${r.publisher_platform}|${r.platform_position}`, `${r.publisher_platform} ${r.platform_position}`]],
     ["region", "region", (r) => [String(r.region), String(r.region)]],
   ];
-  for (const [dim, b, key] of brk) {
+  for (const [dim, b, key] of light ? [] : brk) {
     try {
       const rows = await graph(env, `${act}/insights`, { level: "account", time_increment: "7", breakdowns: b, time_range: JSON.stringify({ since, until }), limit: "500", fields: "spend,impressions,clicks,actions" });
       for (const r of rows) { const [k, l] = key(r); dims.push([dim, k, l, null, r.date_start, Number(r.spend || 0), Number(r.impressions || 0), Number(r.clicks || 0), sumActions(r.actions)]); }
