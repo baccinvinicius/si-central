@@ -251,7 +251,7 @@ function creativeCard(x, plat, teto) {
   return el("button", { class: `cr ${x.situacao}`, type: "button", onclick: () => openCreative(x, plat) },
     el("div", { class: "thumb" }, thumbOf(x, plat), el("span", { class: `sit ${x.situacao}` }, SIT[x.situacao]), x.active ? el("span", { class: "live", title: "Ativo agora" }) : null),
     el("div", { class: "meta" },
-      el("div", { class: "nums" }, el("b", {}, brl(x.spend, 0)), el("span", {}, `${nf.format(Math.round(x.conversions))} res.`), el("span", { class: teto && cpa > teto ? "over" : "" }, cpa ? brl(cpa) : "sem resultado")),
+      el("div", { class: "nums" }, el("b", {}, brl(x.spend, 0)), el("span", {}, `${nf.format(Math.round(x.conversions))} res.`), el("span", { class: (x.teto_criativo || teto) && cpa > (x.teto_criativo || teto) ? "over" : "" }, cpa ? brl(cpa) : "sem resultado")),
       el("div", { class: "where" }, x.campaigns.length > 1 ? `${x.campaigns.length} campanhas, ${x.n_ads} anúncios` : (x.campaigns[0] || "Sem campanha"))));
 }
 
@@ -278,8 +278,8 @@ async function drawCreatives(view) {
   };
   const seg = el("div", { class: "seg", role: "group", "aria-label": "Situação" }, filtros.map(([k, t]) => el("button", { type: "button", "aria-pressed": String(state.crFiltro === k), onclick: (e) => { state.crFiltro = k; [...seg.children].forEach((b) => b.setAttribute("aria-pressed", String(b === e.currentTarget))); fill(); } }, t)));
   holder.append(el("div", { class: "bar" }, seg,
-    el("span", { class: "count" }, r.teto ? `Teto por resultado ${brl(r.teto)}${r.teto_estimado ? " (estimado pela média da conta)" : ""}` : "Defina o teto de custo na Ficha")),
-    el("p", { class: "rule" }, "Validado: pelo menos 14 dias no ar, 3 resultados ou mais e custo dentro do teto. Reprovado: gastou duas vezes o teto e o custo ficou 30% acima dele."),
+    el("span", { class: "count" }, r.teto && !r.teto_estimado ? `Teto por resultado ${brl(r.teto)}` : "Teto por campanha (defina um teto na Ficha para fixar)")),
+    el("p", { class: "rule" }, "Validado: pelo menos 14 dias no ar, 3 resultados ou mais e custo dentro do teto. Reprovado: 7 dias ou mais, gastou duas vezes o teto e o custo ficou 30% acima dele. Sem teto na Ficha, a referência de cada criativo é o custo médio das campanhas onde ele rodou, mais 20%."),
     grid);
   fill();
 }

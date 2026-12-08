@@ -84,6 +84,8 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
     SELECT ?, ?, 'meta', ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]')
     FROM json_each(?) WHERE true
     ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
+  // Substitui o período inteiro (remove cargas semanais ou antigas antes de gravar o dia a dia)
+  stmts.push(env.DB.prepare("DELETE FROM stats_daily WHERE client_id = ? AND platform = 'meta' AND level IN ('ad','campaign') AND date BETWEEN ? AND ?").bind(clientId, since, until));
   for (const [level, list] of [["ad", adRows], ["campaign", campRows]] as const)
     for (let i = 0; i < list.length; i += 1500) stmts.push(env.DB.prepare(st).bind(clientId, agencyId, level, JSON.stringify(list.slice(i, i + 1500))));
   stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks)
