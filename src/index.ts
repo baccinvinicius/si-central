@@ -727,7 +727,7 @@ async function hookGoogle(req: Request, env: Env, clientId: string, sub?: string
     const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(integ.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     const expected = hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${ts}.code`)));
     if (!sameText(expected, (req.headers.get("X-SI-Sig") || "").toLowerCase())) return deny();
-    return new Response(`var DIAS = ${await diasGoogle(env, clientId)};\n${GOOGLE_CODE}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    return new Response(`var DIAS = ${await diasGoogle(env, clientId)};\nvar HIST = ${JSON.stringify(await histWindow(env, clientId, "google"))};\n${GOOGLE_CODE}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
   if (req.method !== "POST") return deny();
   const integ = await env.DB.prepare("SELECT i.secret, i.agency_id FROM integrations i WHERE i.client_id = ? AND i.platform = 'google'").bind(clientId).first<{ secret: string; agency_id: string }>();
@@ -757,6 +757,40 @@ async function diasGoogle(env: Env, clientId: string): Promise<number> {
   return new Date().getUTCHours() === 6 ? 90 : 14;
 }
 
+// Histórico: um pedaço de 30 dias por vez, do mais recente para o mais antigo, sem passar do orçamento diário de gravações
+const HIST_UNITS_DIA = 45000;
+const dayAdd = (d: string, n: number) => new Date(Date.parse(d + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+async function histBudgetOk(env: Env): Promise<boolean> {
+  const r = await env.DB.prepare("SELECT units FROM write_budget WHERE day = ?").bind(new Date().toISOString().slice(0, 10)).first<{ units: number }>();
+  return (r?.units || 0) < HIST_UNITS_DIA;
+}
+async function histSpend(env: Env, units: number) {
+  await env.DB.prepare("INSERT INTO write_budget (day, units) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET units = units + excluded.units")
+    .bind(new Date().toISOString().slice(0, 10), Math.max(1, Math.round(units))).run();
+}
+async function histWindow(env: Env, clientId: string, platform: string, floor?: string): Promise<{ de: string; ate: string; inicio: string | null } | null> {
+  let row = await env.DB.prepare("SELECT oldest, inicio, done FROM backfill WHERE client_id = ? AND platform = ?").bind(clientId, platform).first<{ oldest: string | null; inicio: string | null; done: number }>();
+  if (!row) {
+    const m = await env.DB.prepare("SELECT MIN(date) d FROM stats_daily WHERE client_id = ? AND platform = ?").bind(clientId, platform).first<{ d: string | null }>();
+    const oldest = m?.d || new Date().toISOString().slice(0, 10);
+    await env.DB.prepare("INSERT OR IGNORE INTO backfill (client_id, platform, oldest, inicio) VALUES (?, ?, ?, ?)").bind(clientId, platform, oldest, floor || null).run();
+    row = { oldest, inicio: floor || null, done: 0 };
+  }
+  if (row.done || !row.oldest || !(await histBudgetOk(env))) return null;
+  const ate = dayAdd(row.oldest, -1);
+  let de = dayAdd(ate, -29);
+  const lim = row.inicio || floor;
+  if (lim && de < lim) de = lim;
+  if (lim && ate < lim) { await env.DB.prepare("UPDATE backfill SET done = 1, updated_at = datetime('now') WHERE client_id = ? AND platform = ?").bind(clientId, platform).run(); return null; }
+  return { de, ate, inicio: row.inicio };
+}
+async function histAdvance(env: Env, clientId: string, platform: string, de: string, inicio: string | null | undefined, linhas: number, semDados = false) {
+  const done = semDados || (inicio ? de <= inicio : false) ? 1 : 0;
+  await env.DB.prepare("UPDATE backfill SET oldest = ?, inicio = COALESCE(?, inicio), done = ?, updated_at = datetime('now') WHERE client_id = ? AND platform = ?")
+    .bind(de, inicio || null, done, clientId, platform).run();
+  await histSpend(env, linhas * 3 + 10);
+}
+
 // Recebimento pela conta de administrador (MCC): uma chave da agência para todas as contas
 async function hookGoogleMcc(req: Request, env: Env, agencyId: string, clientId?: string, sub?: string): Promise<Response> {
   const deny = () => new Response("negado", { status: 401 });
@@ -765,10 +799,10 @@ async function hookGoogleMcc(req: Request, env: Env, agencyId: string, clientId?
   if (sub === "/code" && !clientId) {
     if (req.method !== "GET" || !(await signedOk(req, integ.secret, "code"))) return deny();
     const list = await env.DB.prepare("SELECT id, google_ads_id FROM clients WHERE agency_id = ? AND status = 'ativo' AND google_ads_id IS NOT NULL AND google_ads_id != ''").bind(agencyId).all<{ id: string; google_ads_id: string }>();
-    const contas: { id: string; cid: string; dias: number }[] = [];
-    for (const c of list.results) contas.push({ id: c.id, cid: c.google_ads_id.replace(/\D/g, "").replace(/^(\d{3})(\d{3})(\d{4})$/, "$1-$2-$3"), dias: await diasGoogle(env, c.id) });
+    const contas: { id: string; cid: string; dias: number; hist: unknown }[] = [];
+    for (const c of list.results) contas.push({ id: c.id, cid: c.google_ads_id.replace(/\D/g, "").replace(/^(\d{3})(\d{3})(\d{4})$/, "$1-$2-$3"), dias: await diasGoogle(env, c.id), hist: await histWindow(env, c.id, "google") });
     await env.DB.prepare("UPDATE agency_integrations SET last_used = datetime('now') WHERE agency_id = ? AND platform = 'google_mcc'").bind(agencyId).run();
-    return new Response(`var CONTAS = ${JSON.stringify(contas)};\nvar DIAS = 90;\n${GOOGLE_CODE}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    return new Response(`var CONTAS = ${JSON.stringify(contas)};\nvar DIAS = 90;\nvar HIST = null;\n${GOOGLE_CODE}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
   if (req.method !== "POST" || !clientId) return deny();
   const owner = await env.DB.prepare("SELECT id FROM clients WHERE id = ? AND agency_id = ?").bind(clientId, agencyId).first();
@@ -823,6 +857,9 @@ async function googleIngest(env: Env, clientId: string, ag: string, data: any): 
     const list = Array.isArray(data.rows) ? data.rows : [];
     if (list.length > 6000) return new Response("lote grande demais", { status: 400 });
     stmts.push(...dimStatements(env, clientId, ag, "google", list));
+  } else if (data.kind === "hist") {
+    if (!DATE_RE.test(String(data.de)) || (data.inicio != null && !DATE_RE.test(String(data.inicio)))) return new Response("lote inválido", { status: 400 });
+    await histAdvance(env, clientId, "google", String(data.de), data.inicio == null ? null : String(data.inicio), Number(data.linhas) || 0, !!data.semDados);
   } else if (data.kind === "erro") {
     console.error("script google", clientId, String(data.msg || "").slice(0, 500));
     stmts.push(env.DB.prepare("INSERT INTO hook_errors (client_id, platform, msg) VALUES (?, 'google', ?)").bind(clientId, String(data.msg || "").slice(0, 1000)));
@@ -904,7 +941,7 @@ function executarTodas() {
     var it = AdsManagerApp.accounts().withIds([c.cid]).get();
     if (!it.hasNext()) { falhas.push(c.cid + ' (não está nesta MCC)'); continue; }
     AdsManagerApp.select(it.next());
-    CENTRAL = BASE + '/' + c.id; DIAS = c.dias;
+    CENTRAL = BASE + '/' + c.id; DIAS = c.dias; HIST = c.hist || null;
     try { executar(); } catch (e) { falhas.push(c.cid + ': ' + e); }
   }
   if (falhas.length) Logger.log('Contas com problema: ' + falhas.join('; '));
@@ -913,8 +950,25 @@ function executar() {
   var conta = AdsApp.currentAccount();
   var tz = conta.getTimeZone();
   var hoje = new Date();
-  var de = Utilities.formatDate(new Date(hoje.getTime() - DIAS * 86400000), tz, 'yyyy-MM-dd');
-  var ate = Utilities.formatDate(hoje, tz, 'yyyy-MM-dd');
+  coletar(conta, tz, Utilities.formatDate(new Date(hoje.getTime() - DIAS * 86400000), tz, 'yyyy-MM-dd'), Utilities.formatDate(hoje, tz, 'yyyy-MM-dd'), true);
+  if (HIST) {
+    try {
+      var inicio = HIST.inicio;
+      if (!inicio) {
+        var q0 = AdsApp.search("SELECT segments.date FROM customer WHERE segments.date BETWEEN '2005-01-01' AND '" + HIST.ate + "' AND metrics.impressions > 0 ORDER BY segments.date ASC LIMIT 1");
+        if (!q0.hasNext()) { enviar({ kind: 'hist', de: HIST.de, inicio: null, linhas: 0, semDados: true }); HIST = null; }
+        else { inicio = q0.next().segments.date; if (HIST.de < inicio) HIST.de = inicio; }
+      }
+      if (HIST) {
+        var linhas = HIST.de <= HIST.ate ? coletar(conta, tz, HIST.de, HIST.ate, false) : 0;
+        enviar({ kind: 'hist', de: HIST.de, inicio: inicio, linhas: linhas });
+        Logger.log('Histórico: ' + HIST.de + ' a ' + HIST.ate + ' (' + linhas + ' linhas)');
+      }
+    } catch (e) { enviar({ kind: 'erro', msg: 'historico: ' + e }); }
+  }
+  enviar({ kind: 'done' });
+}
+function coletar(conta, tz, de, ate, entidades) {
   var periodo = " segments.date BETWEEN '" + de + "' AND '" + ate + "'";
   var campanhas = {}, grupos = {}, anuncios = {}, rc = [], ra = [];
   var n = function (v) { return Number(v || 0); };
@@ -934,12 +988,12 @@ function executar() {
   it = AdsApp.search("SELECT ad_group.id, campaign.id, ad_group_ad.ad.id, ad_group_ad.ad.name, ad_group_ad.ad.type, ad_group_ad.status, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines FROM ad_group_ad WHERE campaign.status != 'REMOVED' AND ad_group.status != 'REMOVED' AND ad_group_ad.status != 'REMOVED'");
   while (it.hasNext()) { var b = it.next(); var bid = b.adGroup.id + '_' + b.adGroupAd.ad.id; anuncios[bid] = linhaAnuncio(bid, b); }
 
-  enviar({ kind: 'entities', account: conta.getCustomerId(), campaigns: valores(campanhas), adgroups: valores(grupos), ads: valores(anuncios) });
+  if (entidades) enviar({ kind: 'entities', account: conta.getCustomerId(), campaigns: valores(campanhas), adgroups: valores(grupos), ads: valores(anuncios) });
   for (var i = 0; i < rc.length; i += 4000) enviar({ kind: 'stats', level: 'campaign', rows: rc.slice(i, i + 4000) });
   for (var j = 0; j < ra.length; j += 4000) enviar({ kind: 'stats', level: 'ad', rows: ra.slice(j, j + 4000) });
 
   var segunda = function (d) { var x = new Date(d.getTime()); var w = (x.getDay() + 6) % 7; x.setDate(x.getDate() - w); return Utilities.formatDate(x, tz, 'yyyy-MM-dd'); };
-  var semana = " segments.week >= '" + segunda(new Date(hoje.getTime() - DIAS * 86400000)) + "' AND segments.week <= '" + segunda(hoje) + "'";
+  var semana = " segments.week >= '" + segunda(new Date(de + 'T12:00:00Z')) + "' AND segments.week <= '" + segunda(new Date(ate + 'T12:00:00Z')) + "'";
   var dims = [];
   var coleta = function (nome, consulta, linha) {
     try { var q = AdsApp.search(consulta); while (q.hasNext()) { var x = linha(q.next()); if (x) dims.push(x); } }
@@ -971,8 +1025,8 @@ function executar() {
     dims.forEach(function (d) { if (d[0] === 'region' && cidades[d[1]] && cidades[d[1]] !== 1) d[2] = cidades[d[1]]; });
   } catch (e) { enviar({ kind: 'erro', msg: 'nomes de regiao: ' + e }); }
   for (var k = 0; k < dims.length; k += 3000) enviar({ kind: 'dims', rows: dims.slice(k, k + 3000) });
-  enviar({ kind: 'done' });
-  Logger.log('Central atualizada: ' + Object.keys(campanhas).length + ' campanhas, ' + Object.keys(anuncios).length + ' anúncios, ' + dims.length + ' linhas de análise.');
+  if (entidades) Logger.log('Central atualizada: ' + Object.keys(campanhas).length + ' campanhas, ' + Object.keys(anuncios).length + ' anúncios, ' + dims.length + ' linhas de análise.');
+  return rc.length + ra.length + dims.length;
 }
 function linhaAnuncio(id, a) {
   var ad = a.adGroupAd.ad, nome = ad.name;
@@ -1057,6 +1111,23 @@ async function quickMeta(env: Env, ev: ScheduledController) {
   for (const c of list.results) {
     try { await syncMeta(env, c.id, c.agency_id, c.meta_ad_account, since, until, ents, true); }
     catch (e) { console.error("sync rápido meta", c.id, e); }
+  }
+  const mi = new Date(ev.scheduledTime).getUTCMinutes();
+  if (mi >= 30 && mi < 35) await histMeta(env);
+}
+
+// Histórico do Meta: um pedaço de 30 dias por hora, até o limite de 37 meses que o Meta guarda
+async function histMeta(env: Env) {
+  const floor = dayAdd(new Date().toISOString().slice(0, 10), -36 * 30);
+  const list = await env.DB.prepare(`SELECT c.id, c.agency_id, c.meta_ad_account FROM clients c LEFT JOIN backfill b ON b.client_id = c.id AND b.platform = 'meta'
+    WHERE c.status = 'ativo' AND c.meta_ad_account IS NOT NULL AND c.meta_ad_account != '' AND COALESCE(b.done, 0) = 0 ORDER BY b.updated_at IS NOT NULL, b.updated_at LIMIT 1`).all<{ id: string; agency_id: string; meta_ad_account: string }>();
+  for (const c of list.results) {
+    const w = await histWindow(env, c.id, "meta", floor);
+    if (!w) continue;
+    try {
+      const r = await syncMeta(env, c.id, c.agency_id, c.meta_ad_account, w.de, w.ate, false, false);
+      await histAdvance(env, c.id, "meta", w.de, floor, r.linhas);
+    } catch (e) { console.error("histórico meta", c.id, e); }
   }
 }
 
