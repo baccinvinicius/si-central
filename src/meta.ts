@@ -1,0 +1,96 @@
+// Sincronização do Meta Ads pela API de Marketing (token de usuário do sistema, só leitura).
+// Grava campanhas, conjuntos, anúncios com a miniatura do criativo e as métricas por dia.
+
+const GRAPH = "https://graph.facebook.com/v23.0";
+// Ações somadas como resultado: conversas iniciadas, cadastros e contatos
+const RESULT_ACTIONS = ["onsite_conversion.messaging_conversation_started_7d", "lead", "contact_total"];
+
+export interface MetaEnv { DB: D1Database; META_TOKEN?: string }
+
+async function graph(env: MetaEnv, path: string, params: Record<string, string>): Promise<any[]> {
+  if (!env.META_TOKEN) throw new Error("Meta não conectado: falta o token");
+  const out: any[] = [];
+  let url: string | null = `${GRAPH}/${path}?${new URLSearchParams({ ...params, access_token: env.META_TOKEN })}`;
+  for (let page = 0; url && page < 20; page++) {
+    const r = await fetch(url);
+    const body = (await r.json()) as any;
+    if (!r.ok || body.error) throw new Error(`Meta respondeu: ${body?.error?.message || r.status}`);
+    out.push(...(body.data || []));
+    url = body.paging?.next || null;
+  }
+  return out;
+}
+
+function creativeKey(c: any): string | null {
+  if (!c) return null;
+  const s = c.object_story_spec || {};
+  const afs = c.asset_feed_spec || {};
+  const k = c.video_id || s.video_data?.video_id || afs.videos?.[0]?.video_id ||
+    c.image_hash || s.link_data?.image_hash || s.photo_data?.image_hash || afs.images?.[0]?.hash ||
+    s.link_data?.child_attachments?.[0]?.image_hash;
+  return k ? `m_${k}` : c.id ? `c_${c.id}` : null;
+}
+function creativeText(c: any): string | null {
+  if (!c) return null;
+  const s = c.object_story_spec || {};
+  const afs = c.asset_feed_spec || {};
+  return c.body || s.link_data?.message || s.video_data?.message || afs.bodies?.[0]?.text || c.title || null;
+}
+
+const sumActions = (list: any[] | undefined) => (list || []).filter((a) => RESULT_ACTIONS.includes(a.action_type)).reduce((t, a) => t + Number(a.value || 0), 0);
+
+export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string, account: string, since: string, until: string, withEntities: boolean) {
+  const act = `act_${account.replace(/^act_/, "").replace(/\D/g, "")}`;
+  const stmts: D1PreparedStatement[] = [];
+  const ent = `INSERT INTO entities (client_id, agency_id, platform, level, external_id, parent_id, name, status, kind, url, thumb, creative_key, body, created_time)
+    SELECT ?, ?, 'meta', ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'),
+      json_extract(value,'$[5]'), json_extract(value,'$[6]'), json_extract(value,'$[7]'), json_extract(value,'$[8]'), json_extract(value,'$[9]')
+    FROM json_each(?) WHERE true
+    ON CONFLICT (client_id, platform, level, external_id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, status=excluded.status, kind=excluded.kind,
+      url=excluded.url, thumb=COALESCE(excluded.thumb, entities.thumb), creative_key=COALESCE(excluded.creative_key, entities.creative_key),
+      body=COALESCE(excluded.body, entities.body), created_time=COALESCE(excluded.created_time, entities.created_time), updated_at=datetime('now')`;
+  const push = (level: string, rows: unknown[][]) => { for (let i = 0; i < rows.length; i += 400) stmts.push(env.DB.prepare(ent).bind(clientId, agencyId, level, JSON.stringify(rows.slice(i, i + 400)))); };
+
+  if (withEntities) {
+    const [camps, sets, ads] = await Promise.all([
+      graph(env, `${act}/campaigns`, { fields: "id,name,effective_status,objective,created_time", limit: "500" }),
+      graph(env, `${act}/adsets`, { fields: "id,name,campaign_id,effective_status,created_time", limit: "500" }),
+      graph(env, `${act}/ads`, { fields: "id,name,adset_id,effective_status,created_time,creative.thumbnail_width(480).thumbnail_height(480){id,thumbnail_url,image_url,image_hash,video_id,object_type,title,body,object_story_spec,asset_feed_spec}", limit: "300" }),
+    ]);
+    push("campaign", camps.map((c) => [c.id, null, c.name, c.effective_status, c.objective, null, null, null, null, c.created_time?.slice(0, 10)]));
+    push("adset", sets.map((s) => [s.id, s.campaign_id, s.name, s.effective_status, null, null, null, null, null, s.created_time?.slice(0, 10)]));
+    push("ad", ads.map((a) => {
+      const c = a.creative;
+      return [a.id, a.adset_id, a.name, a.effective_status, c?.object_type || null, null, c?.image_url || c?.thumbnail_url || null, creativeKey(c), creativeText(c)?.slice(0, 1500) || null, a.created_time?.slice(0, 10)];
+    }));
+  }
+
+  const rows = await graph(env, `${act}/insights`, {
+    level: "ad", time_increment: "1", time_range: JSON.stringify({ since, until }), limit: "500",
+    fields: "ad_id,campaign_id,date_start,spend,impressions,clicks,actions",
+  });
+  const adRows: unknown[][] = [];
+  const campAgg = new Map<string, number[]>();
+  for (const r of rows) {
+    const conv = sumActions(r.actions);
+    const v = [Number(r.spend || 0), Number(r.impressions || 0), Number(r.clicks || 0), conv];
+    adRows.push([r.ad_id, r.date_start, ...v, 0]);
+    const k = `${r.campaign_id}|${r.date_start}`;
+    const cur = campAgg.get(k) || [0, 0, 0, 0];
+    campAgg.set(k, cur.map((x, i) => x + v[i]));
+  }
+  const campRows = [...campAgg].map(([k, v]) => { const [id, d] = k.split("|"); return [id, d, ...v, 0]; });
+  const st = `INSERT INTO stats_daily (client_id, agency_id, platform, level, external_id, date, spend, impressions, clicks, conversions, conv_value)
+    SELECT ?, ?, 'meta', ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]')
+    FROM json_each(?) WHERE true
+    ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
+  for (const [level, list] of [["ad", adRows], ["campaign", campRows]] as const)
+    for (let i = 0; i < list.length; i += 1500) stmts.push(env.DB.prepare(st).bind(clientId, agencyId, level, JSON.stringify(list.slice(i, i + 1500))));
+  stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks)
+    SELECT client_id, agency_id, 'meta', date, SUM(spend), SUM(impressions), SUM(clicks) FROM stats_daily
+    WHERE client_id = ? AND platform = 'meta' AND level = 'campaign' AND date BETWEEN ? AND ? GROUP BY date
+    ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks`).bind(clientId, since, until));
+  stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?, ?, 'meta', ?)").bind(clientId, agencyId, adRows.length));
+  await env.DB.batch(stmts);
+  return { linhas: adRows.length };
+}

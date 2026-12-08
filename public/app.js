@@ -75,7 +75,7 @@ async function route() {
     state.id = null; state.client = null; drawRail();
     stage.replaceChildren(el("div", { class: "hello" },
       el("h1", {}, "Cada cliente é um sistema."),
-      el("p", {}, state.clients.length ? "Escolha um cliente ao lado para ver os anúncios em órbita, os números e os concorrentes." : "Cadastre o primeiro cliente para começar.")));
+      el("p", {}, state.clients.length ? "Escolha um cliente ao lado para ver os criativos, os números e os concorrentes." : "Cadastre o primeiro cliente para começar.")));
     return;
   }
   if (m[1] === "novo") { state.id = null; state.client = { status: "ativo" }; drawRail(); drawClient("ficha"); return; }
@@ -94,7 +94,7 @@ async function adsOf(plat) {
 }
 
 // ---------- Cabeçalho do cliente ----------
-const TABS = [["geral", "Visão geral"], ["anuncios", "Anúncios"], ["concorrentes", "Concorrentes"], ["ficha", "Ficha"]];
+const TABS = [["geral", "Visão geral"], ["criativos", "Criativos"], ["concorrentes", "Concorrentes"], ["ficha", "Ficha"]];
 function drawClient(tab) {
   const c = state.client, novo = !c.id;
   const stage = $("#stage");
@@ -105,211 +105,119 @@ function drawClient(tab) {
     novo ? null : el("div", { class: "tabs", role: "tablist" }, TABS.map(([k, t]) => el("button", { role: "tab", type: "button", "aria-selected": String(k === tab), onclick: () => go(c.id, k) }, t))),
     view);
   if (novo || tab === "ficha") return drawFicha(view);
-  if (tab === "anuncios") return drawAds(view);
+  if (tab === "criativos" || tab === "anuncios") return drawCreatives(view);
   if (tab === "concorrentes") return drawRivals(view);
   return drawOverview(view);
 }
 
+// ---------- Período ----------
+const iso = (d) => d.toISOString().slice(0, 10);
+const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return iso(d); };
+const addDays = (s, n) => iso(new Date(Date.parse(s) + n * 86400000));
+const PRESETS = [["7", "7 dias"], ["14", "14 dias"], ["30", "30 dias"], ["90", "90 dias"], ["mes", "Este mês"], ["mespassado", "Mês passado"]];
+function presetRange(k) {
+  const t = today(), y = addDays(t, -1);
+  if (k === "mes") return { since: t.slice(0, 8) + "01", until: t };
+  if (k === "mespassado") { const first = t.slice(0, 8) + "01"; const end = addDays(first, -1); return { since: end.slice(0, 8) + "01", until: end }; }
+  return { since: addDays(y, -(Number(k) - 1)), until: y };
+}
+state.per = { k: "30", ...presetRange("30") };
+function periodBar(onChange) {
+  const ini = el("input", { type: "date", value: state.per.since, max: today(), "aria-label": "Início do período" });
+  const fim = el("input", { type: "date", value: state.per.until, max: today(), "aria-label": "Fim do período" });
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Período" },
+    PRESETS.map(([k, t]) => el("button", { type: "button", "aria-pressed": String(state.per.k === k), onclick: () => { state.per = { k, ...presetRange(k) }; onChange(); } }, t)));
+  const custom = () => { if (ini.value && fim.value && ini.value <= fim.value) { state.per = { k: "custom", since: ini.value, until: fim.value }; onChange(); } };
+  ini.addEventListener("change", custom); fim.addEventListener("change", custom);
+  return el("div", { class: "period" }, seg, el("div", { class: "range" }, ini, el("span", {}, "até"), fim));
+}
+const qs = (extra = {}) => new URLSearchParams({ since: state.per.since, until: state.per.until, ...extra }).toString();
+const delta = (cur, prev, invert) => {
+  if (!prev || !Number.isFinite(cur) || !Number.isFinite(prev) || prev === 0) return null;
+  const d = ((cur - prev) / prev) * 100;
+  const good = invert ? d < 0 : d > 0;
+  return el("em", { class: good ? "" : "over" }, `${d > 0 ? "+" : ""}${d.toLocaleString("pt-BR", { maximumFractionDigits: 0 })}%`);
+};
+const PLAT = { meta: "Meta", google: "Google" };
+const SIT = { validado: "Validado", em_teste: "Em teste", reprovado: "Reprovado", sem_teto: "Sem teto" };
+
 // ---------- Visão geral ----------
 async function drawOverview(view) {
-  let data;
-  try { data = await adsOf("meta"); } catch (e) { view.append(el("div", { class: "empty" }, e.message)); return; }
-  const ads = data.anuncios;
-  const c = state.client;
-  const spend = ads.reduce((s, a) => s + a.spend, 0);
-  const withRes = ads.filter((a) => a.results > 0);
-  const results = withRes.reduce((s, a) => s + a.results, 0);
-  const cpr = results ? withRes.reduce((s, a) => s + a.spend, 0) / results : null;
-  const imp = ads.reduce((s, a) => s + a.impressions, 0), clk = ads.reduce((s, a) => s + a.clicks, 0);
-  const ativos = ads.filter((a) => a.status === "ACTIVE").length;
-
-  const ceil = c.cost_ceiling;
-  const fig = (v, k, big) => el("div", { class: "fig" }, el("div", { class: "v" + (big ? " big" : "") }, v), el("div", { class: "k" }, k));
-  const figures = el("div", { class: "figures" },
-    fig(brl(spend, 0), "investidos no Meta desde o início da conta", true),
-    fig(nf.format(Math.round(results)), "contatos e conversas gerados"),
-    fig(cpr === null ? "sem dado" : brl(cpr), ["custo por resultado", ceil && cpr !== null ? [", ", el("em", { class: cpr > ceil ? "over" : "" }, cpr > ceil ? `acima do teto de ${brl(ceil, 0)}` : `dentro do teto de ${brl(ceil, 0)}`)] : null]),
-    fig(pct(imp ? (clk / imp) * 100 : NaN), "de quem viu clicou"),
-    fig(`${nf.format(ads.length)}`, `anúncios já rodaram, ${nf.format(ativos)} ${ativos === 1 ? "ativo" : "ativos"} agora`));
-
-  const tip = el("div", { class: "tip" });
-  const canvas = el("canvas", { role: "img", "aria-label": `Anúncios de ${c.name} em órbita, agrupados por campanha` });
-  const orbit = el("div", { class: "orbit" }, canvas, tip,
-    el("div", { class: "hint" }, ads.length ? "Cada anel é uma campanha. Cada corpo é um anúncio, e o tamanho mostra quanto ele investiu. Os acesos estão ativos." : ""));
-  const ringsUl = el("ul", { class: "rings" });
-  const picked = el("div", {});
-  const system = el("div", { class: "system" }, orbit, figures, ringsUl, picked);
-  view.append(system);
-
-  if (!ads.length) {
-    view.append(el("div", { class: "empty" }, el("strong", {}, "Nenhum anúncio sincronizado"), "Os anúncios deste cliente aparecem aqui depois da primeira sincronização com a conta de anúncios."));
+  const body = el("div");
+  view.append(periodBar(() => drawClient("geral")), body);
+  let d, crs;
+  try {
+    [d, crs] = await Promise.all([api(`/api/clients/${state.id}/overview?${qs()}`), api(`/api/clients/${state.id}/creatives?${qs({ platform: "meta" })}`).catch(() => null)]);
+  } catch (e) { body.append(el("div", { class: "empty" }, el("strong", {}, "Não foi possível carregar"), e.message)); return; }
+  const by = (arr) => Object.fromEntries(arr.map((r) => [r.platform, r]));
+  const cur = by(d.atual), prev = by(d.anterior);
+  const plats = ["meta", "google"].filter((p) => cur[p] || prev[p]);
+  if (!plats.length) {
+    body.append(el("div", { class: "empty" }, el("strong", {}, "Sem dados no período"), "Conecte as contas de anúncio na Ficha ou escolha outro período."));
+    return;
   }
-  const showPick = (a) => {
-    state.pick = a ? a.id : null;
-    picked.replaceChildren(a ? pickedPanel(a) : "");
-  };
-  const o = mountOrbit(canvas, tip, ads, { onPick: showPick, onRing: (i) => [...ringsUl.children].forEach((li, j) => li.classList.toggle("on", j === i)) });
-  state.live.push(o.stop);
-  o.rings.forEach((r, i) => ringsUl.append(el("li", { onmouseenter: () => o.focusRing(i), onmouseleave: () => o.focusRing(-1) },
-    el("i", {}, String(i + 1)), el("span", {}, r.name), el("span", { class: "amt" }, brl(r.spend, 0)))));
-  if (state.pick) showPick(ads.find((a) => a.id === state.pick));
+  const all = plats.reduce((a, p) => ({ spend: a.spend + (cur[p]?.spend || 0), conv: a.conv + (cur[p]?.conversions || 0) }), { spend: 0, conv: 0 });
+  const allPrev = plats.reduce((a, p) => ({ spend: a.spend + (prev[p]?.spend || 0), conv: a.conv + (prev[p]?.conversions || 0) }), { spend: 0, conv: 0 });
+  body.append(el("section", { class: "totals" },
+    el("div", { class: "fig" }, el("div", { class: "v big" }, brl(all.spend, 0)), el("div", { class: "k" }, "investidos no período ", delta(all.spend, allPrev.spend))),
+    el("div", { class: "fig" }, el("div", { class: "v big" }, nf.format(Math.round(all.conv))), el("div", { class: "k" }, "resultados ", delta(all.conv, allPrev.conv))),
+    el("div", { class: "fig" }, el("div", { class: "v big" }, all.conv ? brl(all.spend / all.conv) : "sem dado"), el("div", { class: "k" }, "custo por resultado ", all.conv && allPrev.conv ? delta(all.spend / all.conv, allPrev.spend / allPrev.conv, true) : null))));
 
-  if (data.diario.length > 1) {
-    const cv = el("canvas", { role: "img", "aria-label": "Investimento diário no Meta" });
-    const stip = el("div", { class: "tip" });
-    const total = data.diario.reduce((s, d) => s + d.spend, 0);
-    view.append(el("section", { class: "block" }, el("h2", {}, "Ritmo de investimento"),
-      el("p", { class: "note" }, `${brl(total, 0)} investidos de ${dataBR(data.diario[0].date)} a ${dataBR(data.diario[data.diario.length - 1].date)}. Passe o cursor para ver cada dia.`),
-      el("div", { class: "series" }, cv, stip)));
-    state.live.push(mountSeries(cv, stip, data.diario));
+  body.append(el("section", { class: "plats" }, plats.map((p) => {
+    const c = cur[p] || { spend: 0, impressions: 0, clicks: 0, conversions: 0 }, v = prev[p] || {};
+    const cpa = c.conversions ? c.spend / c.conversions : null, vcpa = v.conversions ? v.spend / v.conversions : null;
+    const sync = d.sincronizado.find((s) => s.platform === p);
+    return el("div", { class: "plat" },
+      el("h3", {}, PLAT[p], el("small", {}, sync ? `atualizado em ${dataBR(sync.at)}` : "")),
+      el("dl", {},
+        el("div", {}, el("dt", {}, "Investimento"), el("dd", {}, brl(c.spend)), el("small", {}, delta(c.spend, v.spend))),
+        el("div", {}, el("dt", {}, p === "google" ? "Conversões" : "Resultados"), el("dd", {}, nf.format(Math.round(c.conversions))), el("small", {}, delta(c.conversions, v.conversions))),
+        el("div", {}, el("dt", {}, "Custo por resultado"), el("dd", {}, cpa ? brl(cpa) : "sem dado"), el("small", {}, cpa && vcpa ? delta(cpa, vcpa, true) : null)),
+        el("div", {}, el("dt", {}, "Taxa de clique"), el("dd", {}, pct(c.impressions ? (c.clicks / c.impressions) * 100 : NaN)))));
+  })));
+
+  // Série diária somando as plataformas, com dias sem veiculação
+  const map = new Map();
+  for (const r of d.serie) { const x = map.get(r.date) || { date: r.date, spend: 0, clicks: 0, conversions: 0 }; x.spend += r.spend; x.clicks += r.clicks; x.conversions += r.conversions; map.set(r.date, x); }
+  const days = [];
+  for (let s = state.per.since; s <= state.per.until; s = addDays(s, 1)) days.push(map.get(s) || { date: s, spend: 0, clicks: 0, conversions: 0 });
+  const cv = el("canvas", { "aria-label": "Investimento por dia" }), stip = el("div", { class: "tip" });
+  body.append(el("section", { class: "block" }, el("h2", {}, "Dia a dia"), el("div", { class: "series" }, cv, stip)));
+  if (days.length > 1) state.live.push(mountSeries(cv, stip, days));
+
+  if (crs && crs.criativos.length) {
+    const top = crs.criativos.filter((x) => x.spend > 0).slice(0, 6);
+    if (top.length) body.append(el("section", { class: "block" },
+      el("div", { class: "block-head" }, el("h2", {}, "Criativos que mais investiram no Meta"), el("button", { class: "link", type: "button", onclick: () => go(state.id, "criativos") }, "Ver todos os criativos")),
+      el("div", { class: "grid-cr small" }, top.map((x) => creativeCard(x, "meta", crs.teto)))));
   }
-  if (data.sincronizado) view.append(el("p", { class: "note", }, `Dados da conta atualizados em ${dataBR(data.sincronizado.at)}.`));
 }
 
-function pickedPanel(a) {
-  const [st] = adStatus(a.status);
-  const acct = state.client.meta_ad_account;
-  const dd = (k, v) => el("div", {}, el("dt", {}, k), el("dd", {}, v));
-  return el("div", { class: "picked" },
-    el("h3", {}, a.name), el("div", { class: "where" }, [a.campaign, st, a.created_time ? `criado em ${dataBR(a.created_time)}` : null].filter(Boolean).join(", ")),
-    el("dl", {},
-      dd("Investido", brl(a.spend)), dd("Impressões", nf.format(a.impressions)), dd("Cliques", nf.format(a.clicks)), dd("CTR", pct(ctrOf(a))),
-      dd("CPM", brl(cpmOf(a))), dd(a.results ? resultName(a.result_type).replace(/^./, (x) => x.toUpperCase()) : "Resultados", a.results ? nf.format(a.results) : "0"), dd("Custo por resultado", a.cost_per_result ? brl(a.cost_per_result) : "sem dado")),
-    el("div", { class: "acts" },
-      acct ? el("a", { class: "link", target: "_blank", rel: "noopener", href: `https://adsmanager.facebook.com/adsmanager/manage/ads?act=${encodeURIComponent(acct)}&selected_ad_ids=${encodeURIComponent(a.id)}` }, "Abrir no Gerenciador de Anúncios") : null,
-      el("button", { class: "link", type: "button", onclick: () => go(state.id, "anuncios") }, "Ver todos os anúncios")));
-}
-
-// Sistema orbital: estrela = cliente, anel = campanha, corpo = anúncio.
-function mountOrbit(cv, tip, ads, { onPick, onRing }) {
-  const ctx = cv.getContext("2d");
-  const byCamp = new Map();
-  for (const a of ads) { const k = a.campaign || "Sem campanha"; if (!byCamp.has(k)) byCamp.set(k, []); byCamp.get(k).push(a); }
-  let groups = [...byCamp.entries()].map(([name, list]) => ({ name, list, spend: list.reduce((s, a) => s + a.spend, 0) })).sort((x, y) => y.spend - x.spend);
-  if (groups.length > 7) {
-    const rest = groups.slice(6);
-    groups = groups.slice(0, 6).concat({ name: `Outras ${rest.length} campanhas`, list: rest.flatMap((g) => g.list), spend: rest.reduce((s, g) => s + g.spend, 0) });
-  }
-  const maxSpend = Math.max(1, ...ads.map((a) => a.spend));
-  const hash = (s) => { let h = 7; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h / 4294967295; };
-  const bodies = [];
-  groups.forEach((g, ring) => {
-    const list = g.list.slice().sort((x, y) => y.spend - x.spend).slice(0, 46);
-    list.forEach((a, i) => bodies.push({ a, ring, th: (i / list.length) * 6.283 + hash(a.id) * 0.5 + ring * 0.9, base: 2.2 + 13 * Math.sqrt(a.spend / maxSpend), size: 0, on: a.status === "ACTIVE" }));
-  });
-  const n = Math.max(1, groups.length), KY = 0.4, ROT = -0.2;
-  let W = 0, H = 0, raf = 0, t0 = performance.now(), last = t0, clock = 0, speed = 1, hover = null, ringFocus = -1, alive = true;
-  const fit = () => {
-    const r = cv.getBoundingClientRect(), d = Math.min(window.devicePixelRatio || 1, 2);
-    W = r.width; H = r.height; cv.width = W * d; cv.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
-  };
-  const ro = new ResizeObserver(fit); ro.observe(cv); fit();
-  const radius = (k, grow) => Math.min(W * 0.48, H * 1.12) * (0.2 + 0.8 * ((k + 1) / n)) * grow;
-  const place = (b, grow) => {
-    const r = radius(b.ring, grow), th = b.th + clock * (0.06 / (0.45 + b.ring * 0.38));
-    const x = r * Math.cos(th), y = r * Math.sin(th) * KY;
-    return { x: W / 2 + x * Math.cos(ROT) - y * Math.sin(ROT), y: H / 2 + x * Math.sin(ROT) + y * Math.cos(ROT), z: Math.sin(th) };
-  };
-  function body(b, p, fade) {
-    const s = b.size * (1 + 0.22 * p.z), sel = state.pick === b.a.id, hot = hover === b || sel;
-    const dimmed = ringFocus >= 0 && ringFocus !== b.ring;
-    ctx.globalAlpha = fade * (dimmed ? 0.18 : 0.55 + 0.45 * (p.z * 0.5 + 0.5));
-    if (b.on) {
-      ctx.shadowColor = "#fe3904"; ctx.shadowBlur = 18 + s;
-      const g = ctx.createRadialGradient(p.x - s * 0.3, p.y - s * 0.3, 0, p.x, p.y, s);
-      g.addColorStop(0, "#ffe2d6"); g.addColorStop(0.45, "#fe3904"); g.addColorStop(1, "#8a1d00");
-      ctx.fillStyle = g;
-    } else {
-      ctx.shadowBlur = 0;
-      const g = ctx.createRadialGradient(p.x - s * 0.35, p.y - s * 0.35, 0, p.x, p.y, s);
-      g.addColorStop(0, "#dfe6f5"); g.addColorStop(1, "#3a4358");
-      ctx.fillStyle = g;
-    }
-    ctx.beginPath(); ctx.arc(p.x, p.y, s, 0, 6.283); ctx.fill();
-    ctx.shadowBlur = 0;
-    if (hot) { ctx.globalAlpha = fade; ctx.strokeStyle = "#f0ebe8"; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(p.x, p.y, s + 5, 0, 6.283); ctx.stroke(); }
-    ctx.globalAlpha = 1;
-  }
-  function frame(now) {
-    if (!alive) return;
-    const dt = Math.min(0.05, (now - last) / 1000); last = now;
-    speed += ((hover ? 0 : 1) - speed) * 0.08;
-    if (!calm) clock += dt * speed;
-    const intro = calm ? 1 : Math.max(0, Math.min(1, (now - t0) / 1500)), grow = 1 - Math.pow(1 - intro, 3);
-    ctx.clearRect(0, 0, W, H);
-    for (let k = 0; k < n; k++) {
-      ctx.strokeStyle = `rgba(240,235,232,${ringFocus === k ? 0.5 : 0.12})`; ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.ellipse(W / 2, H / 2, radius(k, grow), radius(k, grow) * KY, ROT, 0, 6.283); ctx.stroke();
-    }
-    const k = Math.max(0.55, Math.min(1, W / 720));
-    for (const b of bodies) b.size = b.base * k;
-    const pts = bodies.map((b) => ({ b, p: place(b, grow) }));
-    for (const q of pts) q.b.p = q.p;
-    for (const q of pts) if (q.p.z < 0) body(q.b, q.p, intro);
-    const pulse = calm ? 1 : 1 + 0.04 * Math.sin(now / 900), R = 26 * k * pulse;
-    let g = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, R * 5);
-    g.addColorStop(0, "rgba(254,57,4,.42)"); g.addColorStop(0.35, "rgba(254,57,4,.10)"); g.addColorStop(1, "rgba(254,57,4,0)");
-    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(W / 2, H / 2, R * 5, 0, 6.283); ctx.fill();
-    g = ctx.createRadialGradient(W / 2 - 6, H / 2 - 6, 0, W / 2, H / 2, R);
-    g.addColorStop(0, "#fff7f2"); g.addColorStop(0.5, "#ffb294"); g.addColorStop(1, "#fe3904");
-    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(W / 2, H / 2, R, 0, 6.283); ctx.fill();
-    for (const q of pts) if (q.p.z >= 0) body(q.b, q.p, intro);
-    if (!calm || intro < 1 || frame.dirty) { frame.dirty = false; raf = requestAnimationFrame(frame); }
-  }
-  const redraw = () => { if (calm) { frame.dirty = true; cancelAnimationFrame(raf); raf = requestAnimationFrame(frame); } };
-  const hit = (e) => {
-    const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-    let best = null, bd = 1e9;
-    for (const b of bodies) { if (!b.p) continue; const d = Math.hypot(b.p.x - x, b.p.y - y) - b.size; if (d < 9 && d < bd) { bd = d; best = b; } }
-    return { best, x, y };
-  };
-  cv.addEventListener("pointermove", (e) => {
-    const { best, x, y } = hit(e);
-    hover = best; cv.style.cursor = best ? "pointer" : "default";
-    if (best) {
-      const a = best.a;
-      tip.replaceChildren(el("b", {}, a.name), el("span", {}, `${brl(a.spend)} investidos`), el("span", {}, a.results ? `${nf.format(a.results)} ${resultName(a.result_type)} a ${brl(a.cost_per_result)}` : "sem resultado registrado"), el("span", {}, adStatus(a.status)[0]));
-      tip.style.transform = `translate(${Math.min(x + 18, W - 290)}px, ${Math.max(8, y - 20)}px)`;
-    }
-    tip.classList.toggle("on", !!best);
-    onRing(best ? best.ring : ringFocus);
-    redraw();
-  });
-  cv.addEventListener("pointerleave", () => { hover = null; tip.classList.remove("on"); onRing(ringFocus); redraw(); });
-  cv.addEventListener("click", (e) => { const { best } = hit(e); if (best) { onPick(best.a); redraw(); } });
-  raf = requestAnimationFrame(frame);
-  return {
-    rings: groups,
-    focusRing: (i) => { ringFocus = i; redraw(); },
-    stop: () => { alive = false; cancelAnimationFrame(raf); ro.disconnect(); },
-  };
-}
-
-// Série diária de investimento.
 function mountSeries(cv, tip, days) {
   const ctx = cv.getContext("2d");
   let W = 0, H = 0, hover = -1;
   const max = Math.max(1, ...days.map((d) => d.spend));
-  const padL = 4, padB = 26, padT = 12;
-  const X = (i) => padL + (i / (days.length - 1)) * (W - padL * 2);
+  const padL = 4, padB = 26, padT = 12, n = Math.max(1, days.length - 1);
+  const X = (i) => padL + (i / n) * (W - padL * 2);
   const Y = (v) => padT + (1 - v / max) * (H - padT - padB);
   const MES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
   function draw() {
-    const r = cv.getBoundingClientRect(), d = Math.min(window.devicePixelRatio || 1, 2);
-    W = r.width; H = r.height; cv.width = W * d; cv.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+    const r = cv.getBoundingClientRect(), dp = Math.min(window.devicePixelRatio || 1, 2);
+    W = r.width; H = r.height; cv.width = W * dp; cv.height = H * dp; ctx.setTransform(dp, 0, 0, dp, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    ctx.font = "300 12px Poppins, sans-serif"; ctx.fillStyle = "#5d6679"; ctx.textBaseline = "alphabetic";
+    ctx.font = "300 12px Poppins, sans-serif"; ctx.fillStyle = "#5d6679";
+    const step = days.length > 60 ? 0 : days.length > 20 ? 7 : 1;
     days.forEach((dd, i) => {
-      if (dd.date.slice(8) === "01") {
-        ctx.strokeStyle = "rgba(240,235,232,.10)"; ctx.beginPath(); ctx.moveTo(X(i), padT); ctx.lineTo(X(i), H - padB); ctx.stroke();
-        ctx.fillText(MES[+dd.date.slice(5, 7) - 1], X(i) + 4, H - 8);
+      const mark = step === 0 ? dd.date.slice(8) === "01" : i % step === 0;
+      if (mark) {
+        ctx.strokeStyle = "rgba(240,235,232,.08)"; ctx.beginPath(); ctx.moveTo(X(i), padT); ctx.lineTo(X(i), H - padB); ctx.stroke();
+        ctx.fillText(step === 0 ? MES[+dd.date.slice(5, 7) - 1] : dd.date.slice(8) + "/" + dd.date.slice(5, 7), X(i) + 4, H - 8);
       }
     });
     ctx.strokeStyle = "rgba(240,235,232,.28)"; ctx.beginPath(); ctx.moveTo(0, H - padB); ctx.lineTo(W, H - padB); ctx.stroke();
     const g = ctx.createLinearGradient(0, padT, 0, H - padB);
     g.addColorStop(0, "rgba(254,57,4,.34)"); g.addColorStop(1, "rgba(254,57,4,0)");
-    ctx.beginPath(); ctx.moveTo(X(0), H - padB);
-    days.forEach((dd, i) => ctx.lineTo(X(i), Y(dd.spend)));
+    ctx.beginPath(); ctx.moveTo(X(0), H - padB); days.forEach((dd, i) => ctx.lineTo(X(i), Y(dd.spend)));
     ctx.lineTo(X(days.length - 1), H - padB); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
     ctx.beginPath(); days.forEach((dd, i) => (i ? ctx.lineTo(X(i), Y(dd.spend)) : ctx.moveTo(X(i), Y(dd.spend))));
     ctx.strokeStyle = "#fe3904"; ctx.lineWidth = 1.5; ctx.shadowColor = "#fe3904"; ctx.shadowBlur = 10; ctx.stroke(); ctx.shadowBlur = 0;
@@ -322,75 +230,102 @@ function mountSeries(cv, tip, days) {
   const ro = new ResizeObserver(draw); ro.observe(cv);
   cv.addEventListener("pointermove", (e) => {
     const r = cv.getBoundingClientRect();
-    hover = Math.max(0, Math.min(days.length - 1, Math.round(((e.clientX - r.left - padL) / (W - padL * 2)) * (days.length - 1))));
+    hover = Math.max(0, Math.min(days.length - 1, Math.round(((e.clientX - r.left - padL) / (W - padL * 2)) * n)));
     const dd = days[hover];
-    tip.replaceChildren(el("b", {}, dataBR(dd.date)), el("span", {}, `${brl(dd.spend)} investidos`), el("span", {}, `${nf.format(dd.impressions)} impressões, ${nf.format(dd.clicks)} cliques`));
-    tip.style.transform = `translate(${Math.min(X(hover) + 14, W - 240)}px, 6px)`;
+    tip.replaceChildren(el("b", {}, dataBR(dd.date)), el("span", {}, `${brl(dd.spend)} investidos`), el("span", {}, `${nf.format(Math.round(dd.conversions || 0))} resultados, ${nf.format(dd.clicks || 0)} cliques`));
+    tip.style.transform = `translate(${Math.max(0, Math.min(X(hover) + 14, W - 240))}px, 6px)`;
     tip.classList.add("on"); draw();
   });
   cv.addEventListener("pointerleave", () => { hover = -1; tip.classList.remove("on"); draw(); });
   return () => ro.disconnect();
 }
 
-// ---------- Anúncios ----------
-async function drawAds(view) {
-  const seg = el("div", { class: "seg", role: "group", "aria-label": "Plataforma" },
-    [["meta", "Meta"], ["google", "Google"]].map(([k, t]) => el("button", { type: "button", "aria-pressed": String(state.plat === k), onclick: () => { state.plat = k; state.camp = ""; drawClient("anuncios"); } }, t)));
-  let data;
-  try { data = await adsOf(state.plat); } catch (e) { view.append(el("div", { class: "empty" }, e.message)); return; }
-  const all = data.anuncios;
-  if (!all.length) {
-    view.append(el("div", { class: "bar" }, seg), el("div", { class: "empty" },
-      el("strong", {}, state.plat === "google" ? "Google Ads ainda não conectado" : "Nenhum anúncio sincronizado"),
-      state.plat === "google" ? "Os anúncios do Google aparecem aqui quando a conta deste cliente for conectada à central." : "Os anúncios aparecem aqui depois da primeira sincronização com a conta."));
-    return;
-  }
-  const camps = [...new Set(all.map((a) => a.campaign).filter(Boolean))].sort((a, b) => a.localeCompare(b, "pt-BR"));
-  const selCamp = el("select", { "aria-label": "Campanha", onchange: (e) => { state.camp = e.target.value; fill(); } }, el("option", { value: "" }, "Todas as campanhas"), camps.map((c) => el("option", { value: c }, c)));
-  selCamp.value = state.camp;
-  const filtro = el("div", { class: "seg", role: "group", "aria-label": "Situação" },
-    [["todos", "Todos"], ["ativos", "Ativos"], ["parados", "Parados"]].map(([k, t]) => el("button", { type: "button", "aria-pressed": String(state.filtro === k), onclick: (e) => { state.filtro = k; [...filtro.children].forEach((b) => b.setAttribute("aria-pressed", String(b === e.currentTarget))); fill(); } }, t)));
-  const busca = el("input", { type: "search", placeholder: "Buscar anúncio", "aria-label": "Buscar anúncio", oninput: (e) => { state.q = e.target.value; fill(); } });
-  busca.value = state.q;
-  const count = el("span", { class: "count" });
-  const COLS = [["name", "Anúncio", ""], ["status", "Situação", ""], ["spend", "Investido", "num"], ["impressions", "Impressões", "num"], ["ctr", "CTR", "num"], ["cpm", "CPM", "num"], ["results", "Resultados", "num"], ["cost_per_result", "Custo por resultado", "num"], ["created_time", "Criado em", "num"]];
-  const thead = el("thead"), tbody = el("tbody");
-  const val = (a, k) => (k === "ctr" ? ctrOf(a) : k === "cpm" ? cpmOf(a) : a[k]);
-  const maxSpend = Math.max(1, ...all.map((a) => a.spend));
-  function fill() {
-    const q = state.q.toLowerCase();
-    let rows = all.filter((a) => (!state.camp || a.campaign === state.camp) && (state.filtro === "todos" || (state.filtro === "ativos") === (a.status === "ACTIVE")) && (!q || a.name.toLowerCase().includes(q) || (a.campaign || "").toLowerCase().includes(q)));
-    const { k, d } = state.sort;
-    rows.sort((x, y) => {
-      const a = val(x, k), b = val(y, k), na = a === null || a === undefined || Number.isNaN(a), nb = b === null || b === undefined || Number.isNaN(b);
-      if (na || nb) return na === nb ? 0 : na ? 1 : -1;
-      return (typeof a === "string" ? a.localeCompare(b, "pt-BR") : a - b) * d;
-    });
-    const total = rows.reduce((s, a) => s + a.spend, 0);
-    count.textContent = `${nf.format(rows.length)} ${rows.length === 1 ? "anúncio" : "anúncios"}, ${brl(total, 0)} investidos`;
-    thead.replaceChildren(el("tr", {}, COLS.map(([key, t, cls]) => el("th", { class: cls, scope: "col", "aria-sort": k === key ? (d < 0 ? "descending" : "ascending") : null },
-      el("button", { type: "button", onclick: () => { state.sort = { k: key, d: k === key ? -d : key === "name" ? 1 : -1 }; fill(); } }, t)))));
-    tbody.replaceChildren(...rows.map((a) => {
-      const [st, cls] = adStatus(a.status);
-      return el("tr", {},
-        el("td", {}, el("span", { class: "nm" }, a.name), el("span", { class: "cp", title: a.campaign || "" }, a.campaign || "")),
-        el("td", {}, el("span", { class: `st ${cls}` }, st)),
-        el("td", { class: "num" }, el("span", { class: "spend" }, brl(a.spend), bar(a.spend / maxSpend))),
-        el("td", { class: "num" }, nf.format(a.impressions)),
-        el("td", { class: "num" }, pct(ctrOf(a))),
-        el("td", { class: "num" }, brl(cpmOf(a))),
-        el("td", { class: "num", title: a.results ? resultName(a.result_type) : "" }, a.results ? nf.format(a.results) : "0"),
-        el("td", { class: "num" }, a.cost_per_result ? brl(a.cost_per_result) : "sem dado"),
-        el("td", { class: "num" }, dataBR(a.created_time)));
-    }));
-    if (!rows.length) tbody.append(el("tr", {}, el("td", { colspan: String(COLS.length) }, "Nenhum anúncio com esses filtros.")));
-  }
-  const bar = (f) => { const u = el("u"); u.style.width = `${Math.max(2, Math.round(f * 110))}px`; return u; };
-  view.append(el("div", { class: "bar" }, seg, filtro, selCamp, busca, count), el("div", { class: "sheet" }, el("table", {}, thead, tbody)));
+// ---------- Criativos ----------
+function thumbOf(x, plat) {
+  if (x.has_thumb) return el("img", { src: `/media/${state.id}/${plat}/${encodeURIComponent(x.k)}`, alt: "", loading: "lazy", decoding: "async", onerror: (e) => e.target.replaceWith(textThumb(x)) });
+  return textThumb(x);
+}
+function textThumb(x) { return el("div", { class: "tthumb" }, el("span", {}, (x.name || x.body || "Anúncio").replace(/\{Keyword:([^}]*)\}/g, "$1"))); }
+function creativeCard(x, plat, teto) {
+  const cpa = x.conversions ? x.spend / x.conversions : null;
+  return el("button", { class: `cr ${x.situacao}`, type: "button", onclick: () => openCreative(x, plat) },
+    el("div", { class: "thumb" }, thumbOf(x, plat), el("span", { class: `sit ${x.situacao}` }, SIT[x.situacao]), x.active ? el("span", { class: "live", title: "Ativo agora" }) : null),
+    el("div", { class: "meta" },
+      el("div", { class: "nums" }, el("b", {}, brl(x.spend, 0)), el("span", {}, `${nf.format(Math.round(x.conversions))} res.`), el("span", { class: teto && cpa > teto ? "over" : "" }, cpa ? brl(cpa) : "sem resultado")),
+      el("div", { class: "where" }, x.campaigns.length > 1 ? `${x.campaigns.length} campanhas, ${x.n_ads} anúncios` : (x.campaigns[0] || "Sem campanha"))));
+}
+
+async function drawCreatives(view) {
+  state.crPlat = state.crPlat || "meta";
+  state.crFiltro = state.crFiltro || "todos";
+  const holder = el("div");
+  const platSeg = el("div", { class: "seg", role: "group", "aria-label": "Plataforma" },
+    ["meta", "google"].map((p) => el("button", { type: "button", "aria-pressed": String(state.crPlat === p), onclick: () => { state.crPlat = p; drawClient("criativos"); } }, PLAT[p])));
+  view.append(el("div", { class: "bar" }, platSeg), periodBar(() => drawClient("criativos")), holder);
+  let r;
+  try { r = await api(`/api/clients/${state.id}/creatives?${qs({ platform: state.crPlat })}`); }
+  catch (e) { holder.append(el("div", { class: "empty" }, el("strong", {}, "Não foi possível carregar"), e.message)); return; }
+  const list = r.criativos;
+  if (!list.length) { holder.append(el("div", { class: "empty" }, el("strong", {}, `Nenhum criativo do ${PLAT[state.crPlat]} ainda`), state.crPlat === "meta" ? "Os criativos aparecem quando a conta do Meta estiver conectada à central." : "Os anúncios aparecem depois do primeiro envio do script do Google Ads.")); return; }
+  const count = (s) => list.filter((x) => x.situacao === s).length;
+  const ativos = list.filter((x) => x.active).length;
+  const filtros = [["todos", `Todos ${list.length}`], ["ativos", `Ativos ${ativos}`], ["validado", `Validados ${count("validado")}`], ["em_teste", `Em teste ${count("em_teste")}`], ["reprovado", `Reprovados ${count("reprovado")}`]];
+  const grid = el("div", { class: "grid-cr" });
+  const fill = () => {
+    const f = state.crFiltro;
+    const items = list.filter((x) => f === "todos" || (f === "ativos" ? x.active : x.situacao === f));
+    grid.replaceChildren(...(items.length ? items.map((x) => creativeCard(x, state.crPlat, r.teto)) : [el("div", { class: "empty" }, "Nenhum criativo neste filtro.")]));
+  };
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Situação" }, filtros.map(([k, t]) => el("button", { type: "button", "aria-pressed": String(state.crFiltro === k), onclick: (e) => { state.crFiltro = k; [...seg.children].forEach((b) => b.setAttribute("aria-pressed", String(b === e.currentTarget))); fill(); } }, t)));
+  holder.append(el("div", { class: "bar" }, seg,
+    el("span", { class: "count" }, r.teto ? `Teto por resultado ${brl(r.teto)}${r.teto_estimado ? " (estimado pela média da conta)" : ""}` : "Defina o teto de custo na Ficha")),
+    el("p", { class: "rule" }, "Validado: pelo menos 14 dias no ar, 3 resultados ou mais e custo dentro do teto. Reprovado: gastou duas vezes o teto e o custo ficou 30% acima dele."),
+    grid);
   fill();
 }
 
-// ---------- Concorrentes ----------
+async function openCreative(x, plat) {
+  const close = () => { layer.remove(); document.removeEventListener("keydown", esc); };
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const body = el("div", { class: "drawer-body" }, el("p", { class: "dim" }, "Carregando…"));
+  const layer = el("div", { class: "layer", onclick: (e) => { if (e.target === layer) close(); } },
+    el("aside", { class: "drawer", role: "dialog", "aria-modal": "true", "aria-label": "Criativo" },
+      el("button", { class: "x", type: "button", onclick: close, "aria-label": "Fechar" }, "Fechar"),
+      el("div", { class: "drawer-media" }, thumbOf(x, plat)),
+      body));
+  document.body.append(layer); document.addEventListener("keydown", esc);
+  layer.querySelector(".x").focus();
+  let r;
+  try { r = await api(`/api/clients/${state.id}/creative?${qs({ platform: plat, k: x.k })}`); }
+  catch (e) { body.replaceChildren(el("p", {}, e.message)); return; }
+  const lcpa = x.l_conv ? x.l_spend / x.l_conv : null;
+  const camps = new Map();
+  for (const a of r.anuncios) { const k = a.campaign || "Sem campanha"; if (!camps.has(k)) camps.set(k, new Map()); const sets = camps.get(k); const s = a.adset || "Sem conjunto"; if (!sets.has(s)) sets.set(s, []); sets.get(s).push(a); }
+  const cv = el("canvas"), tip = el("div", { class: "tip" });
+  body.replaceChildren(
+    el("div", { class: "drawer-sit" }, el("span", { class: `sit ${x.situacao}` }, SIT[x.situacao]), x.active ? el("span", { class: "st on" }, "Ativo agora") : el("span", { class: "st" }, "Parado")),
+    x.body ? el("p", { class: "copy" }, x.body) : null,
+    el("dl", { class: "kv" },
+      el("div", {}, el("dt", {}, "No período"), el("dd", {}, brl(x.spend)), el("small", {}, `${nf.format(Math.round(x.conversions))} resultados`)),
+      el("div", {}, el("dt", {}, "Desde o início"), el("dd", {}, brl(x.l_spend)), el("small", {}, `${nf.format(Math.round(x.l_conv))} resultados, ${lcpa ? brl(lcpa) + " cada" : "sem resultado"}`)),
+      el("div", {}, el("dt", {}, "Dias no ar"), el("dd", {}, nf.format(x.days)), el("small", {}, x.first ? `de ${dataBR(x.first)} a ${dataBR(x.last)}` : "")),
+      el("div", {}, el("dt", {}, "Teto do cliente"), el("dd", {}, r.teto ? brl(r.teto) : "sem teto"), el("small", {}, r.teto_estimado ? "estimado pela média da conta" : ""))),
+    r.diario.length > 1 ? el("div", { class: "series sm" }, cv, tip) : null,
+    el("h3", {}, "Onde ele roda"),
+    el("div", { class: "tree" }, [...camps].map(([c, sets]) => el("details", { open: true },
+      el("summary", {}, el("span", {}, c)),
+      [...sets].map(([s, ads]) => el("details", { open: true, class: "set" },
+        el("summary", {}, el("span", {}, s)),
+        el("ul", {}, ads.map((a) => { const [t, cls] = adStatus(a.status === "ENABLED" ? "ACTIVE" : a.status); return el("li", {},
+          el("span", { class: `st ${cls}` }, a.name),
+          el("span", { class: "n" }, `${brl(a.spend, 0)} no período, ${nf.format(Math.round(a.conversions))} res.`)); }))))))));
+  if (r.diario.length > 1) {
+    const days = []; const m = new Map(r.diario.map((d) => [d.date, d]));
+    for (let s = r.diario[0].date; s <= r.diario.at(-1).date; s = addDays(s, 1)) days.push(m.get(s) || { date: s, spend: 0, clicks: 0, conversions: 0 });
+    mountSeries(cv, tip, days);
+  }
+}
+
 function drawRivals(view) {
   const c = state.client, list = c.concorrentes || [];
   const wrap = el("div", { class: "rivals" });

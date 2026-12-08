@@ -1,3 +1,4 @@
+import { syncMeta } from "./meta";
 // Central SI Digital: API e entrega do painel.
 // Segurança: o acesso passa pelo Cloudflare Access. Este Worker confere o token
 // do Access em toda requisição e recusa qualquer uma sem token válido (fecha por padrão).
@@ -8,6 +9,8 @@ export interface Env {
   ACCESS_TEAM_DOMAIN: string; // ex.: sidigital.cloudflareaccess.com
   ACCESS_AUD: string;         // tag AUD da aplicação no Access
   BOOTSTRAP_ADMIN: string;    // e-mail do administrador geral
+  META_TOKEN?: string;        // token de usuário do sistema do Meta (só leitura), guardado como segredo
+  MEDIA?: R2Bucket;           // miniaturas e vídeos guardados
 }
 
 type Role = "admin_geral" | "admin_agencia" | "equipe" | "cliente";
@@ -299,6 +302,108 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     return json({ ok: true, anuncios: ads.length, dias: daily.length });
   }
 
+  // Visão geral por período: totais por plataforma, período anterior e série diária
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/(overview|creatives|creative)$/);
+  if (mm && m === "GET") {
+    const clientId = mm[1];
+    const cli = await env.DB.prepare(`SELECT id, cost_ceiling FROM clients WHERE id = ? AND agency_id = ?${scope}`).bind(clientId, u.agency_id, ...scopeArgs).first<{ id: string; cost_ceiling: number | null }>();
+    if (!cli) return fail(404, "Cliente não encontrado");
+    const since = url.searchParams.get("since") || "";
+    const until = url.searchParams.get("until") || "";
+    if (!DATE_RE.test(since) || !DATE_RE.test(until) || since > until) return fail(400, "Período inválido");
+
+    if (mm[2] === "overview") {
+      const days = Math.round((Date.parse(until) - Date.parse(since)) / 86400000) + 1;
+      const pu = new Date(Date.parse(since) - 86400000).toISOString().slice(0, 10);
+      const ps = new Date(Date.parse(since) - days * 86400000).toISOString().slice(0, 10);
+      const tot = (a: string, b: string) => env.DB.prepare(`SELECT platform, SUM(spend) spend, SUM(impressions) impressions, SUM(clicks) clicks, SUM(conversions) conversions
+        FROM stats_daily WHERE client_id = ? AND level = 'campaign' AND date BETWEEN ? AND ? GROUP BY platform`).bind(clientId, a, b).all();
+      const [cur, prev, series, sync] = await Promise.all([
+        tot(since, until), tot(ps, pu),
+        env.DB.prepare(`SELECT date, platform, SUM(spend) spend, SUM(clicks) clicks, SUM(conversions) conversions FROM stats_daily
+          WHERE client_id = ? AND level = 'campaign' AND date BETWEEN ? AND ? GROUP BY date, platform ORDER BY date`).bind(clientId, since, until).all(),
+        env.DB.prepare(`SELECT platform, MAX(at) at FROM sync_log WHERE client_id = ? GROUP BY platform`).bind(clientId).all(),
+      ]);
+      return json({ atual: cur.results, anterior: prev.results, serie: series.results, sincronizado: sync.results, periodo_anterior: { since: ps, until: pu } });
+    }
+
+    const platform = url.searchParams.get("platform") === "google" ? "google" : "meta";
+    // Teto de custo: o da ficha; sem ele, o custo médio da conta nos dados guardados com folga de 20%
+    let ceiling = cli.cost_ceiling, estimado = false;
+    if (!ceiling) {
+      const avg = await env.DB.prepare("SELECT SUM(spend) / NULLIF(SUM(conversions),0) cpa FROM stats_daily WHERE client_id = ? AND platform = ? AND level = 'campaign'").bind(clientId, platform).first<{ cpa: number | null }>();
+      if (avg?.cpa) { ceiling = Math.round(avg.cpa * 1.2 * 100) / 100; estimado = true; }
+    }
+    const classify = (L: number, C: number, D: number) => {
+      if (!ceiling) return "sem_teto";
+      const cpa = C > 0 ? L / C : null;
+      if (D >= 14 && C >= 3 && cpa !== null && cpa <= ceiling) return "validado";
+      if (L >= 2 * ceiling && (cpa === null || cpa > 1.3 * ceiling)) return "reprovado";
+      return "em_teste";
+    };
+    const statsCte = `WITH s AS (SELECT external_id,
+        SUM(CASE WHEN date BETWEEN ?2 AND ?3 THEN spend ELSE 0 END) psp, SUM(CASE WHEN date BETWEEN ?2 AND ?3 THEN impressions ELSE 0 END) pim,
+        SUM(CASE WHEN date BETWEEN ?2 AND ?3 THEN clicks ELSE 0 END) pcl, SUM(CASE WHEN date BETWEEN ?2 AND ?3 THEN conversions ELSE 0 END) pcv,
+        SUM(spend) lsp, SUM(conversions) lcv, COUNT(DISTINCT CASE WHEN spend > 0 THEN date END) days,
+        MIN(CASE WHEN spend > 0 THEN date END) first, MAX(CASE WHEN spend > 0 THEN date END) last
+      FROM stats_daily WHERE client_id = ?1 AND platform = ?4 AND level = 'ad' GROUP BY external_id)`;
+
+    if (mm[2] === "creatives") {
+      const r = await env.DB.prepare(`${statsCte}
+        SELECT COALESCE(e.creative_key, e.external_id) k, MAX(e.kind) kind, MAX(e.body) body, MAX(e.name) name, MAX(e.url) url,
+          MAX(CASE WHEN e.thumb IS NOT NULL THEN 1 ELSE 0 END) has_thumb, MIN(e.created_time) created,
+          COUNT(DISTINCT e.external_id) n_ads, MAX(CASE WHEN e.status IN ('ACTIVE','ENABLED') THEN 1 ELSE 0 END) active,
+          json_group_array(DISTINCT c.name) campaigns, COUNT(DISTINCT g.external_id) n_sets,
+          SUM(COALESCE(s.psp,0)) spend, SUM(COALESCE(s.pim,0)) impressions, SUM(COALESCE(s.pcl,0)) clicks, SUM(COALESCE(s.pcv,0)) conversions,
+          SUM(COALESCE(s.lsp,0)) l_spend, SUM(COALESCE(s.lcv,0)) l_conv, MAX(COALESCE(s.days,0)) days, MIN(s.first) first, MAX(s.last) last
+        FROM entities e
+        LEFT JOIN s ON s.external_id = e.external_id
+        LEFT JOIN entities g ON g.client_id = e.client_id AND g.platform = e.platform AND g.level = 'adset' AND g.external_id = e.parent_id
+        LEFT JOIN entities c ON c.client_id = e.client_id AND c.platform = e.platform AND c.level = 'campaign' AND c.external_id = g.parent_id
+        WHERE e.client_id = ?1 AND e.platform = ?4 AND e.level = 'ad'
+        GROUP BY k HAVING l_spend > 0 OR active = 1
+        ORDER BY spend DESC, l_spend DESC LIMIT 500`).bind(clientId, since, until, platform).all<any>();
+      const list = r.results.map((x) => ({ ...x, campaigns: JSON.parse(x.campaigns || "[]").filter(Boolean), situacao: classify(x.l_spend, x.l_conv, x.days) }));
+      return json({ plataforma: platform, teto: ceiling, teto_estimado: estimado, criativos: list });
+    }
+
+    // Detalhe de um criativo: onde ele roda e como foi dia a dia
+    const key = url.searchParams.get("k") || "";
+    if (!/^[0-9A-Za-z_:-]{1,120}$/.test(key)) return fail(400, "Criativo inválido");
+    const [ads, daily] = await Promise.all([
+      env.DB.prepare(`${statsCte}
+        SELECT e.external_id id, e.name, e.status, e.created_time, g.name adset, c.name campaign, c.status campaign_status,
+          COALESCE(s.psp,0) spend, COALESCE(s.pim,0) impressions, COALESCE(s.pcl,0) clicks, COALESCE(s.pcv,0) conversions, COALESCE(s.lsp,0) l_spend, COALESCE(s.lcv,0) l_conv, s.first, s.last
+        FROM entities e LEFT JOIN s ON s.external_id = e.external_id
+        LEFT JOIN entities g ON g.client_id = e.client_id AND g.platform = e.platform AND g.level = 'adset' AND g.external_id = e.parent_id
+        LEFT JOIN entities c ON c.client_id = e.client_id AND c.platform = e.platform AND c.level = 'campaign' AND c.external_id = g.parent_id
+        WHERE e.client_id = ?1 AND e.platform = ?4 AND e.level = 'ad' AND COALESCE(e.creative_key, e.external_id) = ?5
+        ORDER BY spend DESC, l_spend DESC`).bind(clientId, since, until, platform, key).all(),
+      env.DB.prepare(`SELECT d.date, SUM(d.spend) spend, SUM(d.clicks) clicks, SUM(d.conversions) conversions FROM stats_daily d
+        JOIN entities e ON e.client_id = d.client_id AND e.platform = d.platform AND e.level = 'ad' AND e.external_id = d.external_id
+        WHERE d.client_id = ? AND d.platform = ? AND d.level = 'ad' AND COALESCE(e.creative_key, e.external_id) = ? GROUP BY d.date ORDER BY d.date`).bind(clientId, platform, key).all(),
+    ]);
+    return json({ anuncios: ads.results, diario: daily.results, teto: ceiling, teto_estimado: estimado });
+  }
+
+  // Sincronização manual do Meta (o automático roda todo dia pelo agendamento)
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/sync\/meta$/);
+  if (mm && m === "POST") {
+    if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
+    const cli = await env.DB.prepare("SELECT id, meta_ad_account FROM clients WHERE id = ? AND agency_id = ?").bind(mm[1], u.agency_id).first<{ id: string; meta_ad_account: string | null }>();
+    if (!cli) return fail(404, "Cliente não encontrado");
+    if (!cli.meta_ad_account) return fail(400, "Preencha a conta de anúncios Meta na ficha");
+    if (!env.META_TOKEN) return fail(400, "Meta ainda não conectado na central");
+    const b = (await req.json()) as any;
+    if (!DATE_RE.test(b?.since || "") || !DATE_RE.test(b?.until || "") || b.since > b.until) return fail(400, "Período inválido");
+    if (Date.parse(b.until) - Date.parse(b.since) > 31 * 86400000) return fail(400, "Período máximo de 31 dias por envio");
+    try {
+      const r = await syncMeta(env, cli.id, u.agency_id, cli.meta_ad_account, b.since, b.until, !!b.entities);
+      await audit(env, req, u, email, "sincronizar", "meta", cli.id, { since: b.since, until: b.until });
+      return json({ ok: true, ...r });
+    } catch (e: any) { return fail(502, String(e?.message || "Falha no Meta").slice(0, 300)); }
+  }
+
   // Integração do Google Ads: status e geração do script com a chave do cliente
   mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/integrations\/google$/);
   if (mm) {
@@ -485,7 +590,45 @@ function enviar(dados) {
 `;
 }
 
+// Miniatura do criativo: guardada no R2 na primeira vez que é vista, porque o link do Meta expira
+async function serveThumb(env: Env, u: User, clientId: string, platform: string, key: string): Promise<Response> {
+  const owner = await env.DB.prepare(`SELECT id FROM clients WHERE id = ? AND agency_id = ?${u.role === "cliente" ? " AND id = ?" : ""}`)
+    .bind(clientId, u.agency_id, ...(u.role === "cliente" ? [u.client_id] : [])).first();
+  if (!owner) return new Response(null, { status: 404 });
+  const objKey = `thumb/${clientId}/${platform}/${key}`;
+  const cached = env.MEDIA ? await env.MEDIA.get(objKey) : null;
+  const send = (body: ReadableStream | ArrayBuffer, type: string) => {
+    const r = withHeaders(new Response(body, { headers: { "Content-Type": type } }));
+    r.headers.set("Cache-Control", "private, max-age=604800");
+    return r;
+  };
+  if (cached) return send(cached.body, cached.httpMetadata?.contentType || "image/jpeg");
+  const row = await env.DB.prepare("SELECT thumb FROM entities WHERE client_id = ? AND platform = ? AND level = 'ad' AND COALESCE(creative_key, external_id) = ? AND thumb IS NOT NULL ORDER BY updated_at DESC LIMIT 1")
+    .bind(clientId, platform, key).first<{ thumb: string }>();
+  if (!row?.thumb || !/^https:\/\/[a-z0-9.-]+\.(fbcdn\.net|facebook\.com|cdninstagram\.com)\//i.test(row.thumb)) return new Response(null, { status: 404 });
+  const r = await fetch(row.thumb);
+  const type = r.headers.get("Content-Type") || "";
+  if (!r.ok || !type.startsWith("image/")) return new Response(null, { status: 404 });
+  const buf = await r.arrayBuffer();
+  if (buf.byteLength > 5_000_000) return new Response(null, { status: 404 });
+  if (env.MEDIA) await env.MEDIA.put(objKey, buf, { httpMetadata: { contentType: type } });
+  return send(buf, type);
+}
+
+// Agendamento diário: atualiza os últimos 3 dias do Meta de cada cliente com conta cadastrada
+async function dailyMeta(env: Env) {
+  if (!env.META_TOKEN) return;
+  const until = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+  const since = new Date(Date.parse(until) - 2 * 86400000).toISOString().slice(0, 10);
+  const list = await env.DB.prepare("SELECT id, agency_id, meta_ad_account FROM clients WHERE status = 'ativo' AND meta_ad_account IS NOT NULL AND meta_ad_account != ''").all<{ id: string; agency_id: string; meta_ad_account: string }>();
+  for (const c of list.results) {
+    try { await syncMeta(env, c.id, c.agency_id, c.meta_ad_account, since, until, true); }
+    catch (e) { console.error("sync meta", c.id, e); }
+  }
+}
+
 export default {
+  async scheduled(_ev: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(dailyMeta(env)); },
   async fetch(req: Request, env: Env): Promise<Response> {
     try {
       const hook = new URL(req.url).pathname.match(/^\/hook\/google\/([0-9a-f-]{36})$/);
@@ -501,6 +644,8 @@ export default {
         return withHeaders(new Response("Seu e-mail não tem acesso a esta central.", { status: 403, headers: { "Content-Type": "text/plain; charset=utf-8" } }));
       }
       const url = new URL(req.url);
+      const media = url.pathname.match(/^\/media\/([0-9a-f-]{36})\/(meta|google)\/([0-9A-Za-z_:-]{1,120})$/);
+      if (media && req.method === "GET") return await serveThumb(env, user, media[1], media[2], media[3]);
       if (url.pathname.startsWith("/api/")) {
         try {
           return await api(req, env, user, email);
