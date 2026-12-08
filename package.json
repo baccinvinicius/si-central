@@ -1,0 +1,14 @@
+{
+  "name": "si-central",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "check": "tsc --noEmit",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20251014.0",
+    "typescript": "5.9.3",
+    "wrangler": "4.45.0"
+  }
+}

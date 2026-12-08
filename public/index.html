@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Central SI Digital</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="dot"></span>Central SI Digital</div>
+  <div class="who" id="who"></div>
+</header>
+<main class="wrap">
+  <aside class="side">
+    <div class="side-head">
+      <h1>Clientes</h1>
+      <button class="btn primary" id="novo">Novo cliente</button>
+    </div>
+    <div class="filters" role="tablist">
+      <button class="chip on" data-f="">Todos</button>
+      <button class="chip" data-f="ativo">Ativos</button>
+      <button class="chip" data-f="pausado">Pausados</button>
+      <button class="chip" data-f="encerrado">Encerrados</button>
+    </div>
+    <input class="search" id="busca" placeholder="Buscar cliente" autocomplete="off">
+    <ul class="list" id="lista"></ul>
+  </aside>
+  <section class="main" id="painel">
+    <div class="empty">Escolha um cliente na lista ou cadastre um novo.</div>
+  </section>
+</main>
+<div class="toast" id="toast" hidden></div>
+<script src="/app.js" defer></script>
+</body>
+</html>

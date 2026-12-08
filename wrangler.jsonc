@@ -1,0 +1,22 @@
+{
+  // Central SI Digital: cadastro de clientes e inteligência de concorrentes.
+  "name": "si-central",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "si-central", "database_id": "a9a10988-a8cc-4b6d-b4bf-1a5969250207", "migrations_dir": "migrations" }
+  ],
+  "vars": {
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_AUD": "",
+    "BOOTSTRAP_ADMIN": "baccinvinicius@gmail.com"
+  },
+  "observability": { "enabled": true }
+}
