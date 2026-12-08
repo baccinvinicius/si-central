@@ -48,7 +48,8 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
     FROM json_each(?) WHERE true
     ON CONFLICT (client_id, platform, level, external_id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, status=excluded.status, kind=excluded.kind,
       url=excluded.url, thumb=COALESCE(excluded.thumb, entities.thumb), creative_key=COALESCE(excluded.creative_key, entities.creative_key),
-      body=COALESCE(excluded.body, entities.body), created_time=COALESCE(excluded.created_time, entities.created_time), updated_at=datetime('now')`;
+      body=COALESCE(excluded.body, entities.body), created_time=COALESCE(excluded.created_time, entities.created_time), updated_at=datetime('now')
+      WHERE entities.parent_id IS NOT excluded.parent_id OR entities.name IS NOT excluded.name OR entities.status IS NOT excluded.status OR entities.kind IS NOT excluded.kind OR entities.url IS NOT excluded.url OR entities.thumb IS NOT COALESCE(excluded.thumb, entities.thumb) OR entities.creative_key IS NOT COALESCE(excluded.creative_key, entities.creative_key) OR entities.body IS NOT COALESCE(excluded.body, entities.body) OR entities.created_time IS NOT COALESCE(excluded.created_time, entities.created_time)`;
   const push = (level: string, rows: unknown[][]) => { for (let i = 0; i < rows.length; i += 400) stmts.push(env.DB.prepare(ent).bind(clientId, agencyId, level, JSON.stringify(rows.slice(i, i + 400)))); };
 
   if (withEntities) {
@@ -83,15 +84,20 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
   const st = `INSERT INTO stats_daily (client_id, agency_id, platform, level, external_id, date, spend, impressions, clicks, conversions, conv_value)
     SELECT ?, ?, 'meta', ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]')
     FROM json_each(?) WHERE true
-    ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
+    ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value
+      WHERE stats_daily.spend IS NOT excluded.spend OR stats_daily.impressions IS NOT excluded.impressions OR stats_daily.clicks IS NOT excluded.clicks OR stats_daily.conversions IS NOT excluded.conversions OR stats_daily.conv_value IS NOT excluded.conv_value`;
   // Substitui o período inteiro (remove cargas semanais ou antigas antes de gravar o dia a dia)
-  stmts.push(env.DB.prepare("DELETE FROM stats_daily WHERE client_id = ? AND platform = 'meta' AND level IN ('ad','campaign') AND date BETWEEN ? AND ?").bind(clientId, since, until));
-  for (const [level, list] of [["ad", adRows], ["campaign", campRows]] as const)
+  // Grava só o que mudou e apaga só as linhas do período que não vieram mais (economiza gravações no D1)
+  for (const [level, list] of [["ad", adRows], ["campaign", campRows]] as const) {
     for (let i = 0; i < list.length; i += 1500) stmts.push(env.DB.prepare(st).bind(clientId, agencyId, level, JSON.stringify(list.slice(i, i + 1500))));
+    stmts.push(env.DB.prepare(`DELETE FROM stats_daily WHERE client_id = ? AND platform = 'meta' AND level = ? AND date BETWEEN ? AND ?
+      AND external_id || '|' || date NOT IN (SELECT json_extract(value,'$[0]') || '|' || json_extract(value,'$[1]') FROM json_each(?))`).bind(clientId, level, since, until, JSON.stringify(list.map((r) => [r[0], r[1]]))));
+  }
   stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks)
     SELECT client_id, agency_id, 'meta', date, SUM(spend), SUM(impressions), SUM(clicks) FROM stats_daily
     WHERE client_id = ? AND platform = 'meta' AND level = 'campaign' AND date BETWEEN ? AND ? GROUP BY date
-    ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks`).bind(clientId, since, until));
+    ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks
+      WHERE ad_daily.spend IS NOT excluded.spend OR ad_daily.impressions IS NOT excluded.impressions OR ad_daily.clicks IS NOT excluded.clicks`).bind(clientId, since, until));
   // Públicos: idade e gênero, posicionamento e região, por semana
   const dims: unknown[][] = [];
   const brk: [string, string, (r: any) => [string, string]][] = [
@@ -108,7 +114,8 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
   const dsql = `INSERT INTO dims (client_id, agency_id, platform, dim, key, label, extra, period, spend, impressions, clicks, conversions)
     SELECT ?, ?, 'meta', json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'),
       json_extract(value,'$[5]'), json_extract(value,'$[6]'), json_extract(value,'$[7]'), json_extract(value,'$[8]') FROM json_each(?) WHERE true
-    ON CONFLICT (client_id, platform, dim, key, period) DO UPDATE SET label=excluded.label, spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions`;
+    ON CONFLICT (client_id, platform, dim, key, period) DO UPDATE SET label=excluded.label, spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions
+      WHERE dims.label IS NOT excluded.label OR dims.spend IS NOT excluded.spend OR dims.impressions IS NOT excluded.impressions OR dims.clicks IS NOT excluded.clicks OR dims.conversions IS NOT excluded.conversions`;
   for (let i = 0; i < dims.length; i += 1000) stmts.push(env.DB.prepare(dsql).bind(clientId, agencyId, JSON.stringify(dims.slice(i, i + 1000))));
   stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?, ?, 'meta', ?)").bind(clientId, agencyId, adRows.length));
   await env.DB.batch(stmts);

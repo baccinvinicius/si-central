@@ -286,7 +286,8 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT (client_id, platform, external_id) DO UPDATE SET name=excluded.name, campaign=excluded.campaign, status=excluded.status, created_time=excluded.created_time,
           spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, results=excluded.results, result_type=excluded.result_type,
-          cost_per_result=excluded.cost_per_result, creative_id=excluded.creative_id, updated_at=datetime('now')`)
+          cost_per_result=excluded.cost_per_result, creative_id=excluded.creative_id, updated_at=datetime('now')
+      WHERE ads.name IS NOT excluded.name OR ads.campaign IS NOT excluded.campaign OR ads.status IS NOT excluded.status OR ads.created_time IS NOT excluded.created_time OR ads.spend IS NOT excluded.spend OR ads.impressions IS NOT excluded.impressions OR ads.clicks IS NOT excluded.clicks OR ads.results IS NOT excluded.results OR ads.result_type IS NOT excluded.result_type OR ads.cost_per_result IS NOT excluded.cost_per_result OR ads.creative_id IS NOT excluded.creative_id`)
         .bind(clientId, u.agency_id, platform, id, name, str(a.campaign, 300), str(a.status, 30), str(a.created_time, 30), num(a.spend), Math.round(num(a.impressions)), Math.round(num(a.clicks)),
           numOrNull(a.results), str(a.result_type, 80), numOrNull(a.cost_per_result), str(String(a.creative_id ?? ""), 40)));
     }
@@ -294,7 +295,8 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
       const date = str(d?.date, 10);
       if (!date || !DATE_RE.test(date)) return fail(400, "Data inválida no lote");
       stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks) VALUES (?,?,?,?,?,?,?)
-        ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks`)
+        ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks
+      WHERE ad_daily.spend IS NOT excluded.spend OR ad_daily.impressions IS NOT excluded.impressions OR ad_daily.clicks IS NOT excluded.clicks`)
         .bind(clientId, u.agency_id, platform, date, num(d.spend), Math.round(num(d.impressions)), Math.round(num(d.clicks))));
     }
     stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?,?,?,?)").bind(clientId, u.agency_id, platform, ads.length));
@@ -567,7 +569,8 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT (client_id, source, ad_id) DO UPDATE SET competitor_id=COALESCE(excluded.competitor_id, market_ads.competitor_id), page_name=excluded.page_name, body=excluded.body, title=excluded.title, link=excluded.link,
           snapshot_url=excluded.snapshot_url, media_url=COALESCE(excluded.media_url, market_ads.media_url), media_type=COALESCE(excluded.media_type, market_ads.media_type), last_seen=excluded.last_seen, days_running=excluded.days_running,
-          active=excluded.active, platforms=excluded.platforms, variations=excluded.variations, goal=COALESCE(excluded.goal, market_ads.goal), score=excluded.score, hook=COALESCE(excluded.hook, market_ads.hook), analysis=COALESCE(excluded.analysis, market_ads.analysis), fetched_at=datetime('now')`)
+          active=excluded.active, platforms=excluded.platforms, variations=excluded.variations, goal=COALESCE(excluded.goal, market_ads.goal), score=excluded.score, hook=COALESCE(excluded.hook, market_ads.hook), analysis=COALESCE(excluded.analysis, market_ads.analysis), fetched_at=datetime('now')
+      WHERE market_ads.competitor_id IS NOT COALESCE(excluded.competitor_id, market_ads.competitor_id) OR market_ads.page_name IS NOT excluded.page_name OR market_ads.body IS NOT excluded.body OR market_ads.title IS NOT excluded.title OR market_ads.link IS NOT excluded.link OR market_ads.snapshot_url IS NOT excluded.snapshot_url OR market_ads.media_url IS NOT COALESCE(excluded.media_url, market_ads.media_url) OR market_ads.media_type IS NOT COALESCE(excluded.media_type, market_ads.media_type) OR market_ads.last_seen IS NOT excluded.last_seen OR market_ads.days_running IS NOT excluded.days_running OR market_ads.active IS NOT excluded.active OR market_ads.platforms IS NOT excluded.platforms OR market_ads.variations IS NOT excluded.variations OR market_ads.goal IS NOT COALESCE(excluded.goal, market_ads.goal) OR market_ads.score IS NOT excluded.score OR market_ads.hook IS NOT COALESCE(excluded.hook, market_ads.hook) OR market_ads.analysis IS NOT COALESCE(excluded.analysis, market_ads.analysis)`)
         .bind(clientId, u.agency_id, a.source === "google" ? "google" : "meta", String(a.ad_id), s(a.competitor_id, 36), s(a.page_name, 200), s(a.page_id, 40), s(a.body, 3000), s(a.title, 300), s(a.link, 500), s(a.snapshot_url, 500), s(a.media_url, 1000), s(a.media_type, 20),
           s(a.started, 10), s(a.last_seen, 10), Math.max(0, Math.round(Number(a.days_running) || 0)), a.active ? 1 : 0, s(a.platforms, 200), Math.max(1, Math.round(Number(a.variations) || 1)), s(a.goal, 40), Number(a.score) || 0, s(a.hook, 500), s(a.analysis, 4000)));
       const jobs: number[] = Array.isArray(b?.jobs) ? b.jobs.filter((x: any) => Number.isInteger(x)) : [];
@@ -652,11 +655,13 @@ async function importBundle(env: Env, clientId: string, agencyId: string, platfo
     FROM json_each(?) WHERE json_extract(value,'$[0]') IS NOT NULL
     ON CONFLICT (client_id, platform, level, external_id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, status=excluded.status, kind=COALESCE(excluded.kind, entities.kind),
       url=COALESCE(excluded.url, entities.url), thumb=COALESCE(excluded.thumb, entities.thumb), creative_key=COALESCE(excluded.creative_key, entities.creative_key),
-      body=COALESCE(excluded.body, entities.body), created_time=COALESCE(excluded.created_time, entities.created_time), updated_at=datetime('now')`;
+      body=COALESCE(excluded.body, entities.body), created_time=COALESCE(excluded.created_time, entities.created_time), updated_at=datetime('now')
+      WHERE entities.parent_id IS NOT excluded.parent_id OR entities.name IS NOT excluded.name OR entities.status IS NOT excluded.status OR entities.kind IS NOT COALESCE(excluded.kind, entities.kind) OR entities.url IS NOT COALESCE(excluded.url, entities.url) OR entities.thumb IS NOT COALESCE(excluded.thumb, entities.thumb) OR entities.creative_key IS NOT COALESCE(excluded.creative_key, entities.creative_key) OR entities.body IS NOT COALESCE(excluded.body, entities.body) OR entities.created_time IS NOT COALESCE(excluded.created_time, entities.created_time)`;
   const st = `INSERT INTO stats_daily (client_id, agency_id, platform, level, external_id, date, spend, impressions, clicks, conversions, conv_value)
     SELECT ?, ?, ?, ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]')
     FROM json_each(?) WHERE json_extract(value,'$[0]') IS NOT NULL
-    ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
+    ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value
+      WHERE stats_daily.spend IS NOT excluded.spend OR stats_daily.impressions IS NOT excluded.impressions OR stats_daily.clicks IS NOT excluded.clicks OR stats_daily.conversions IS NOT excluded.conversions OR stats_daily.conv_value IS NOT excluded.conv_value`;
   let ne = 0, ns = 0;
   // replace: { since, until } apaga as métricas do período antes de gravar (troca carga semanal por dia a dia)
   if (b.replace && DATE_RE.test(String(b.replace.since)) && DATE_RE.test(String(b.replace.until)))
@@ -695,7 +700,8 @@ function dimStatements(env: Env, clientId: string, agencyId: string, platform: s
   const sql = `INSERT INTO dims (client_id, agency_id, platform, dim, key, label, extra, period, spend, impressions, clicks, conversions)
     SELECT ?, ?, ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'),
       json_extract(value,'$[5]'), json_extract(value,'$[6]'), json_extract(value,'$[7]'), json_extract(value,'$[8]') FROM json_each(?) WHERE true
-    ON CONFLICT (client_id, platform, dim, key, period) DO UPDATE SET label=excluded.label, extra=excluded.extra, spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions`;
+    ON CONFLICT (client_id, platform, dim, key, period) DO UPDATE SET label=excluded.label, extra=excluded.extra, spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions
+      WHERE dims.label IS NOT excluded.label OR dims.extra IS NOT excluded.extra OR dims.spend IS NOT excluded.spend OR dims.impressions IS NOT excluded.impressions OR dims.clicks IS NOT excluded.clicks OR dims.conversions IS NOT excluded.conversions`;
   const out: D1PreparedStatement[] = [];
   for (let i = 0; i < clean.length; i += 1000) out.push(env.DB.prepare(sql).bind(clientId, agencyId, platform, JSON.stringify(clean.slice(i, i + 1000))));
   return out;
@@ -781,7 +787,8 @@ async function googleIngest(env: Env, clientId: string, ag: string, data: any): 
   const upsertEnt = `INSERT INTO entities (client_id, agency_id, platform, level, external_id, parent_id, name, status, kind, url)
     SELECT ?, ?, 'google', ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]')
     FROM json_each(?) WHERE true
-    ON CONFLICT (client_id, platform, level, external_id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, status=excluded.status, kind=excluded.kind, url=excluded.url, updated_at=datetime('now')`;
+    ON CONFLICT (client_id, platform, level, external_id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, status=excluded.status, kind=excluded.kind, url=excluded.url, updated_at=datetime('now')
+      WHERE entities.parent_id IS NOT excluded.parent_id OR entities.name IS NOT excluded.name OR entities.status IS NOT excluded.status OR entities.kind IS NOT excluded.kind OR entities.url IS NOT excluded.url`;
 
   if (data.kind === "entities") {
     if (data.account && /^[0-9-]{6,20}$/.test(String(data.account)))
@@ -809,7 +816,8 @@ async function googleIngest(env: Env, clientId: string, ag: string, data: any): 
     const sql = `INSERT INTO stats_daily (client_id, agency_id, platform, level, external_id, date, spend, impressions, clicks, conversions, conv_value)
       SELECT ?, ?, 'google', ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]')
       FROM json_each(?) WHERE true
-      ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
+      ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value
+      WHERE stats_daily.spend IS NOT excluded.spend OR stats_daily.impressions IS NOT excluded.impressions OR stats_daily.clicks IS NOT excluded.clicks OR stats_daily.conversions IS NOT excluded.conversions OR stats_daily.conv_value IS NOT excluded.conv_value`;
     for (let i = 0; i < rows.length; i += 1500) stmts.push(env.DB.prepare(sql).bind(clientId, ag, level, JSON.stringify(rows.slice(i, i + 1500))));
   } else if (data.kind === "dims") {
     const list = Array.isArray(data.rows) ? data.rows : [];
@@ -823,7 +831,8 @@ async function googleIngest(env: Env, clientId: string, ag: string, data: any): 
     stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks)
       SELECT client_id, agency_id, 'google', date, SUM(spend), SUM(impressions), SUM(clicks) FROM stats_daily
       WHERE client_id = ? AND platform = 'google' AND level = 'campaign' GROUP BY date
-      ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks`).bind(clientId));
+      ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks
+      WHERE ad_daily.spend IS NOT excluded.spend OR ad_daily.impressions IS NOT excluded.impressions OR ad_daily.clicks IS NOT excluded.clicks`).bind(clientId));
     stmts.push(env.DB.prepare(`INSERT INTO ads (client_id, agency_id, platform, external_id, name, campaign, status, spend, impressions, clicks, results, result_type, cost_per_result)
       SELECT e.client_id, e.agency_id, 'google', e.external_id, e.name, c.name, e.status, COALESCE(t.sp,0), COALESCE(t.im,0), COALESCE(t.cl,0), t.cv, 'Conversões',
         CASE WHEN t.cv > 0 THEN t.sp / t.cv END
@@ -833,7 +842,8 @@ async function googleIngest(env: Env, clientId: string, ag: string, data: any): 
       LEFT JOIN (SELECT external_id, SUM(spend) sp, SUM(impressions) im, SUM(clicks) cl, SUM(conversions) cv FROM stats_daily WHERE client_id = ? AND platform = 'google' AND level = 'ad' GROUP BY external_id) t ON t.external_id = e.external_id
       WHERE e.client_id = ? AND e.platform = 'google' AND e.level = 'ad' AND true
       ON CONFLICT (client_id, platform, external_id) DO UPDATE SET name=excluded.name, campaign=excluded.campaign, status=excluded.status, spend=excluded.spend,
-        impressions=excluded.impressions, clicks=excluded.clicks, results=excluded.results, result_type=excluded.result_type, cost_per_result=excluded.cost_per_result, updated_at=datetime('now')`).bind(clientId, clientId));
+        impressions=excluded.impressions, clicks=excluded.clicks, results=excluded.results, result_type=excluded.result_type, cost_per_result=excluded.cost_per_result, updated_at=datetime('now')
+      WHERE ads.name IS NOT excluded.name OR ads.campaign IS NOT excluded.campaign OR ads.status IS NOT excluded.status OR ads.spend IS NOT excluded.spend OR ads.impressions IS NOT excluded.impressions OR ads.clicks IS NOT excluded.clicks OR ads.results IS NOT excluded.results OR ads.result_type IS NOT excluded.result_type OR ads.cost_per_result IS NOT excluded.cost_per_result`).bind(clientId, clientId));
     stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) SELECT ?, ?, 'google', COUNT(*) FROM entities WHERE client_id = ? AND platform = 'google' AND level = 'ad'").bind(clientId, ag, clientId));
   } else return new Response("tipo inválido", { status: 400 });
   if (stmts.length) await env.DB.batch(stmts);
