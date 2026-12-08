@@ -3,7 +3,7 @@
 
 const $ = (s, root = document) => root.querySelector(s);
 const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-const state = { clients: [], busca: "", id: null, tab: "geral", client: null, ads: {}, plat: "meta", filtro: "todos", camp: "", q: "", sort: { k: "spend", d: -1 }, pick: null, live: [] };
+const state = { clients: [], busca: "", id: null, sec: "resumo", client: null, query: {}, sort2: {}, openNav: new Set(), crPlat: "meta", crFiltro: "todos", live: [] };
 
 // ---------- Utilidades ----------
 async function api(path, opts = {}) {
@@ -46,70 +46,6 @@ const ctrOf = (a) => (a.impressions ? (a.clicks / a.impressions) * 100 : NaN);
 const cpmOf = (a) => (a.impressions ? (a.spend / a.impressions) * 1000 : null);
 function stopLive() { for (const f of state.live) f(); state.live = []; }
 
-// ---------- Trilho ----------
-async function loadClients() {
-  state.clients = await api("/api/clients");
-  drawRail();
-}
-function drawRail() {
-  const ul = $("#lista");
-  ul.replaceChildren();
-  const b = state.busca.toLowerCase();
-  const items = state.clients.filter((c) => !b || (c.name || "").toLowerCase().includes(b) || (c.segment || "").toLowerCase().includes(b));
-  if (!items.length) { ul.append(el("li", { class: "none" }, state.clients.length ? "Nenhum cliente com esse nome." : "Nenhum cliente cadastrado.")); return; }
-  for (const c of items) {
-    ul.append(el("li", {}, el("button", { type: "button", "aria-current": state.id === c.id ? "page" : null, onclick: () => go(c.id, "geral") },
-      el("span", { class: `orb ${c.status}`, title: STATUS[c.status] || "" }),
-      el("span", { class: "nm" }, c.name),
-      c.segment ? el("span", { class: "sg" }, c.segment) : null)));
-  }
-}
-
-// ---------- Navegação ----------
-function go(id, tab) { location.hash = id ? `#/c/${id}/${tab || "geral"}` : "#/"; }
-async function route() {
-  stopLive();
-  const m = location.hash.match(/^#\/c\/([0-9a-f-]{36}|novo)\/?(\w+)?/);
-  const stage = $("#stage");
-  if (!m) {
-    state.id = null; state.client = null; drawRail();
-    stage.replaceChildren(el("div", { class: "hello" },
-      el("h1", {}, "Cada cliente é um sistema."),
-      el("p", {}, state.clients.length ? "Escolha um cliente ao lado para ver os criativos, os números e os concorrentes." : "Cadastre o primeiro cliente para começar.")));
-    return;
-  }
-  if (m[1] === "novo") { state.id = null; state.client = { status: "ativo" }; drawRail(); drawClient("ficha"); return; }
-  const changed = state.id !== m[1];
-  state.id = m[1]; state.tab = m[2] || "geral";
-  drawRail();
-  try {
-    if (changed || !state.client || !state.client.id) { state.client = await api(`/api/clients/${state.id}`); state.pick = null; state.camp = ""; state.q = ""; state.filtro = "todos"; }
-    drawClient(state.tab);
-  } catch (e) { stage.replaceChildren(el("div", { class: "empty" }, el("strong", {}, "Cliente não encontrado"), e.message)); }
-}
-async function adsOf(plat) {
-  const key = `${state.id}:${plat}`;
-  if (!state.ads[key]) state.ads[key] = await api(`/api/clients/${state.id}/ads?platform=${plat}`);
-  return state.ads[key];
-}
-
-// ---------- Cabeçalho do cliente ----------
-const TABS = [["geral", "Visão geral"], ["criativos", "Criativos"], ["concorrentes", "Concorrentes"], ["ficha", "Ficha"]];
-function drawClient(tab) {
-  const c = state.client, novo = !c.id;
-  const stage = $("#stage");
-  const view = el("div", { class: "view" });
-  const sub = [c.segment, STATUS[c.status], c.start_date ? `cliente desde ${dataBR(c.start_date)}` : null].filter(Boolean).join(", ");
-  stage.replaceChildren(
-    el("header", { class: "head" }, el("div", {}, el("h1", {}, novo ? "Novo cliente" : c.name), novo ? null : el("div", { class: "sub" }, sub))),
-    novo ? null : el("div", { class: "tabs", role: "tablist" }, TABS.map(([k, t]) => el("button", { role: "tab", type: "button", "aria-selected": String(k === tab), onclick: () => go(c.id, k) }, t))),
-    view);
-  if (novo || tab === "ficha") return drawFicha(view);
-  if (tab === "criativos" || tab === "anuncios") return drawCreatives(view);
-  if (tab === "concorrentes") return drawRivals(view);
-  return drawOverview(view);
-}
-
 // ---------- Período ----------
 const iso = (d) => d.toISOString().slice(0, 10);
 const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return iso(d); };
@@ -141,10 +77,315 @@ const delta = (cur, prev, invert) => {
 const PLAT = { meta: "Meta", google: "Google" };
 const SIT = { validado: "Validado", em_teste: "Em teste", reprovado: "Reprovado", sem_teto: "Sem teto" };
 
+// ---------- Contas e navegação (estilo gerenciador de anúncios) ----------
+async function loadClients() { state.clients = await api("/api/clients"); drawPicker(); }
+const NAV_CLIENT = [
+  ["geral", "Visão geral"],
+  ["meta", "Meta Ads", [["meta/campanhas", "Campanhas"], ["meta/conjuntos", "Conjuntos de anúncios"], ["meta/anuncios", "Anúncios"], ["meta/criativos", "Criativos"],
+    ["meta/publicos", "Públicos", [["meta/publico-idade", "Idade e gênero"], ["meta/publico-posicionamento", "Posicionamento"], ["meta/publico-regiao", "Região"]]]]],
+  ["google", "Google Ads", [["google/campanhas", "Campanhas"], ["google/grupos", "Grupos de anúncios"], ["google/anuncios", "Anúncios"], ["google/palavras", "Palavras-chave"], ["google/termos", "Termos de pesquisa"], ["google/titulos", "Títulos e descrições"],
+    ["google/publicos", "Públicos", [["google/publico-idade", "Idade"], ["google/publico-genero", "Gênero"], ["google/publico-dispositivo", "Dispositivo"], ["google/publico-horario", "Horário"], ["google/publico-regiao", "Região"]]]]],
+  ["intel", "Inteligência", [["inteligencia", "Diagnóstico"], ["concorrentes", "Concorrentes"]]],
+  ["ficha", "Ficha e integrações"],
+];
+const NAV_AGENCY = [["resumo", "Resumo da agência"], ["clientes", "Clientes"], ["alertas", "Alertas"]];
+function go(id, tab) { location.hash = id ? `#/c/${id}/${tab === "criativos" ? "meta/criativos" : tab || "geral"}` : "#/"; }
+const navTo = (sec, params) => { location.hash = `#/c/${state.id}/${sec}${params ? "?" + new URLSearchParams(params) : ""}`; };
+
+function drawPicker() {
+  const cur = state.id ? state.clients.find((c) => c.id === state.id) : null;
+  $("#conta-nome").textContent = state.id === "novo" ? "Novo cliente" : cur ? cur.name : "Todas as contas";
+  $("#conta-sub").textContent = cur ? (cur.segment || "") : `${state.clients.length} clientes`;
+  const ul = $("#conta-lista"); ul.replaceChildren();
+  const b = (state.busca || "").toLowerCase();
+  ul.append(el("li", {}, el("button", { type: "button", "aria-current": !state.id ? "page" : null, onclick: () => { closePicker(); location.hash = "#/"; } }, el("b", {}, "Todas as contas"), el("small", {}, "Resumo da SI Digital"))));
+  for (const c of state.clients.filter((c) => !b || c.name.toLowerCase().includes(b) || (c.segment || "").toLowerCase().includes(b)))
+    ul.append(el("li", {}, el("button", { type: "button", "aria-current": state.id === c.id ? "page" : null, onclick: () => { closePicker(); go(c.id, "geral"); } },
+      el("span", { class: `orb ${c.status}` }), el("b", {}, c.name), c.segment ? el("small", {}, c.segment) : null)));
+}
+function closePicker() { $("#conta-painel").hidden = true; $("#conta").setAttribute("aria-expanded", "false"); }
+
+function drawNav() {
+  const nav = $("#side"); nav.replaceChildren();
+  const sec = state.sec;
+  const item = ([k, t, kids], depth) => {
+    if (!kids) {
+      const href = state.id ? `#/c/${state.id}/${k}` : `#/a/${k}`;
+      return el("li", {}, el("a", { href, class: `d${depth}`, "aria-current": sec === k ? "page" : null }, t));
+    }
+    const open = kids.some(function has(x) { return x[0] === sec || (x[2] && x[2].some(has)); }) || state.openNav.has(k);
+    const btn = el("button", { type: "button", class: `grp d${depth}`, "aria-expanded": String(open), onclick: () => { open ? state.openNav.delete(k) : state.openNav.add(k); drawNav(); } }, t);
+    return el("li", {}, btn, open ? el("ul", {}, kids.map((x) => item(x, depth + 1))) : null);
+  };
+  nav.append(el("ul", { class: "nav" }, (state.id ? NAV_CLIENT : NAV_AGENCY).map((x) => item(x, 0))));
+}
+
+async function route() {
+  stopLive(); closePicker();
+  const h = location.hash;
+  const [path, query] = h.split("?");
+  state.query = Object.fromEntries(new URLSearchParams(query || ""));
+  const stage = $("#stage");
+  let m = path.match(/^#\/c\/([0-9a-f-]{36}|novo)\/?(.*)$/);
+  if (m && m[1] === "novo") { state.id = "novo"; state.sec = "ficha"; state.client = { status: "ativo" }; drawPicker(); $("#side").replaceChildren(); return renderClient(); }
+  if (!m) {
+    state.id = null; state.client = null;
+    const a = path.match(/^#\/a\/(\w+)/);
+    state.sec = a ? a[1] : "resumo";
+    drawPicker(); drawNav();
+    return renderAgency();
+  }
+  const changed = state.id !== m[1];
+  state.id = m[1]; state.sec = m[2] || "geral";
+  drawPicker(); drawNav();
+  try {
+    if (changed || !state.client || state.client.id !== state.id) state.client = await api(`/api/clients/${state.id}`);
+    renderClient();
+  } catch (e) { stage.replaceChildren(el("div", { class: "empty" }, el("strong", {}, "Cliente não encontrado"), e.message)); }
+}
+function drawClient() { renderClient(); }
+
+const SEC_TITLE = {};
+(function walk(list, parent) { for (const [k, t, kids] of list) { SEC_TITLE[k] = parent ? `${parent} · ${t}` : t; if (kids) walk(kids, parent ? `${parent} · ${t}` : t); } })(NAV_CLIENT, "");
+
+function renderClient() {
+  stopLive();
+  const c = state.client, stage = $("#stage"), sec = state.sec;
+  const view = el("div", { class: "view" });
+  const noPeriod = ["ficha", "concorrentes"].includes(sec) || state.id === "novo";
+  const crumbs = (SEC_TITLE[sec] || "Visão geral").split(" · ");
+  stage.replaceChildren(
+    el("header", { class: "head" },
+      el("div", {}, el("div", { class: "crumbs" }, crumbs.join(" / ")), el("h1", {}, state.id === "novo" ? "Novo cliente" : crumbs[crumbs.length - 1] === "Visão geral" ? c.name : crumbs[crumbs.length - 1])),
+      noPeriod ? null : periodBar(() => renderClient())),
+    view);
+  if (state.id === "novo" || sec === "ficha") return drawFicha(view);
+  if (sec === "concorrentes") return drawRivals(view);
+  if (sec === "geral") return drawOverview(view);
+  if (sec === "inteligencia") return drawIntel(view);
+  if (sec === "meta/criativos") { state.crPlat = "meta"; return drawCreatives(view); }
+  const [plat, sub] = sec.split("/");
+  if (["campanhas", "conjuntos", "grupos", "anuncios"].includes(sub)) return drawTree(view, plat, sub);
+  if (DIMS[sec]) return drawDim(view, plat, DIMS[sec]);
+  view.append(el("div", { class: "empty" }, el("strong", {}, "Selecione um item no menu")));
+}
+
+// ---------- Tabela no estilo gerenciador ----------
+const ctr = (r) => (r.impressions ? (r.clicks / r.impressions) * 100 : NaN);
+function dataTable(cols, rows, opts = {}) {
+  const st = state.sort2[opts.id] || { k: opts.sortDefault || "spend", d: -1 };
+  const wrap = el("div", { class: "sheet" });
+  const draw = () => {
+    const sorted = [...rows].sort((a, b) => { const k = st.k; const va = a[k] ?? -Infinity, vb = b[k] ?? -Infinity; return (typeof va === "string" ? va.localeCompare(vb) : va - vb) * st.d; });
+    const tot = opts.total ? opts.total(rows) : null;
+    wrap.replaceChildren(el("table", {},
+      el("thead", {}, el("tr", {}, cols.map((c) => el("th", { class: c.num ? "num" : "", "aria-sort": st.k === c.k ? (st.d < 0 ? "descending" : "ascending") : null },
+        c.sort === false ? c.t : el("button", { type: "button", onclick: () => { st.d = st.k === c.k ? -st.d : -1; st.k = c.k; state.sort2[opts.id] = st; draw(); } }, c.t))))),
+      el("tbody", {}, sorted.length ? sorted.map((r) => el("tr", { class: opts.rowClass ? opts.rowClass(r) : "" }, cols.map((c) => el("td", { class: c.num ? "num" : "" }, c.f ? c.f(r) : r[c.k] ?? ""))))
+        : el("tr", {}, el("td", { colspan: cols.length, class: "none" }, opts.empty || "Nada no período."))),
+      tot ? el("tfoot", {}, el("tr", {}, cols.map((c, i) => el("td", { class: c.num ? "num" : "" }, i === 0 ? "Total" : c.tot ? c.tot(tot) : "")))) : null));
+  };
+  draw();
+  return wrap;
+}
+const metricCols = (resLabel = "Resultados") => [
+  { k: "spend", t: "Investimento", num: true, f: (r) => brl(r.spend || 0), tot: (t) => brl(t.spend) },
+  { k: "impressions", t: "Impressões", num: true, f: (r) => nf.format(r.impressions || 0), tot: (t) => nf.format(t.impressions) },
+  { k: "clicks", t: "Cliques", num: true, f: (r) => nf.format(r.clicks || 0), tot: (t) => nf.format(t.clicks) },
+  { k: "ctr", t: "CTR", num: true, f: (r) => pct(r.ctr), tot: (t) => pct(ctr(t)) },
+  { k: "cpc", t: "CPC", num: true, f: (r) => (r.cpc ? brl(r.cpc) : "sem dado"), tot: (t) => (t.clicks ? brl(t.spend / t.clicks) : "") },
+  { k: "conversions", t: resLabel, num: true, f: (r) => nf.format(Math.round((r.conversions || 0) * 10) / 10), tot: (t) => nf.format(Math.round(t.conversions)) },
+  { k: "cpa", t: "Custo por resultado", num: true, f: (r) => (r.cpa ? el("span", { class: r.over ? "over" : "" }, brl(r.cpa)) : r.spend > 0 ? el("span", { class: "over" }, "sem resultado") : "sem dado"), tot: (t) => (t.conversions ? brl(t.spend / t.conversions) : "") },
+];
+const sumRows = (rows) => rows.reduce((t, r) => ({ spend: t.spend + (r.spend || 0), impressions: t.impressions + (r.impressions || 0), clicks: t.clicks + (r.clicks || 0), conversions: t.conversions + (r.conversions || 0) }), { spend: 0, impressions: 0, clicks: 0, conversions: 0 });
+const derive = (r) => Object.assign(r, { ctr: ctr(r), cpc: r.clicks ? r.spend / r.clicks : null, cpa: r.conversions ? r.spend / r.conversions : null });
+function statusCell(s) { const [t, cls] = adStatus(s === "ENABLED" ? "ACTIVE" : s); return el("span", { class: `st ${cls}` }, t); }
+
+// ---------- Estrutura: campanhas, conjuntos ou grupos, anúncios ----------
+async function loadTree(plat) {
+  const t = await api(`/api/clients/${state.id}/tree?${qs({ platform: plat })}`);
+  const ents = { campaign: new Map(), adset: new Map(), ad: new Map() };
+  for (const e of t.entidades) ents[e.level].set(e.id, { ...e, spend: 0, impressions: 0, clicks: 0, conversions: 0, l_spend: 0, l_conv: 0 });
+  const adStats = new Map(t.anuncios.map((r) => [r.id, r]));
+  const life = new Map(t.historico.map((r) => [r.id, r]));
+  for (const ad of ents.ad.values()) {
+    Object.assign(ad, adStats.get(ad.id) || {}, { l_spend: life.get(ad.id)?.spend || 0, l_conv: life.get(ad.id)?.conversions || 0 });
+    const set = ents.adset.get(ad.parent); ad.set = set; ad.camp = set ? ents.campaign.get(set.parent) : null;
+    if (set) for (const k of ["spend", "impressions", "clicks", "conversions"]) set[k] += ad[k] || 0;
+    if (set) set.n = (set.n || 0) + 1;
+  }
+  const campStats = new Map(t.campanhas.map((r) => [r.id, r]));
+  for (const c of ents.campaign.values()) {
+    const s = campStats.get(c.id);
+    if (s) Object.assign(c, { spend: s.spend, impressions: s.impressions, clicks: s.clicks, conversions: s.conversions });
+    else for (const set of ents.adset.values()) if (set.parent === c.id) for (const k of ["spend", "impressions", "clicks", "conversions"]) c[k] += set[k] || 0;
+  }
+  for (const set of ents.adset.values()) set.camp = ents.campaign.get(set.parent);
+  for (const map of Object.values(ents)) for (const r of map.values()) derive(r);
+  // referência de custo: custo por resultado da campanha
+  for (const map of [ents.adset, ents.ad]) for (const r of map.values()) { const camp = r.camp; if (camp && camp.cpa && r.cpa) r.over = r.cpa > camp.cpa * 1.3; }
+  return ents;
+}
+async function drawTree(view, plat, sub) {
+  const holder = el("div"); view.append(holder);
+  let ents;
+  try { ents = await loadTree(plat); } catch (e) { holder.append(el("div", { class: "empty" }, el("strong", {}, "Não foi possível carregar"), e.message)); return; }
+  if (!ents.campaign.size) { holder.append(emptyPlat(plat)); return; }
+  const level = sub === "campanhas" ? "campaign" : sub === "anuncios" ? "ad" : "adset";
+  const fc = state.query.c, fs = state.query.s;
+  const onlySpend = state.onlySpend !== false;
+  let rows = [...ents[level].values()];
+  if (fc) rows = rows.filter((r) => (level === "adset" ? r.parent : r.camp?.id) === fc);
+  if (fs && level === "ad") rows = rows.filter((r) => r.parent === fs);
+  if (onlySpend) rows = rows.filter((r) => r.spend > 0 || r.status === "ACTIVE" || r.status === "ENABLED");
+  const setName = plat === "google" ? "Grupos" : "Conjuntos", setSec = plat === "google" ? "grupos" : "conjuntos";
+  const crumbs = [];
+  if (fc) crumbs.push(el("a", { href: `#/c/${state.id}/${plat}/campanhas` }, "Todas as campanhas"), el("span", {}, ents.campaign.get(fc)?.name || "Campanha"));
+  if (fs) { const s = ents.adset.get(fs); crumbs.push(el("a", { href: `#/c/${state.id}/${plat}/${setSec}?c=${s?.parent || ""}` }, s?.camp?.name || "Campanha"), el("span", {}, s?.name || "Conjunto")); }
+  const toggle = el("label", { class: "chk" }, el("input", { type: "checkbox", checked: onlySpend ? true : null, onchange: (e) => { state.onlySpend = e.target.checked; renderClient(); } }), "Só com investimento no período ou ativos");
+  holder.append(el("div", { class: "bar" }, crumbs.length ? el("nav", { class: "trail" }, crumbs) : null, toggle, el("span", { class: "count" }, `${rows.length} ${level === "campaign" ? "campanhas" : level === "adset" ? setName.toLowerCase() : "anúncios"}`)));
+  const nameCol = { k: "name", t: level === "campaign" ? "Campanha" : level === "adset" ? setName.replace(/s$/, "") : "Anúncio", f: (r) => {
+    const sub2 = level === "campaign" ? el("span", { class: "cp" }, `${[...ents.adset.values()].filter((s) => s.parent === r.id).length} ${setName.toLowerCase()}`) : el("span", { class: "cp" }, level === "adset" ? r.camp?.name || "" : `${r.camp?.name || ""} / ${r.set?.name || ""}`);
+    const link = level === "campaign" ? `#/c/${state.id}/${plat}/${setSec}?c=${r.id}` : level === "adset" ? `#/c/${state.id}/${plat}/anuncios?s=${r.id}` : null;
+    const thumb = level === "ad" && plat === "meta" && r.has_thumb ? el("img", { class: "mini", src: `/media/${state.id}/meta/${encodeURIComponent(r.k)}`, alt: "", loading: "lazy" }) : null;
+    return el("div", { class: "namecell" }, thumb, el("div", {}, link ? el("a", { href: link, class: "nm" }, r.name) : el("span", { class: "nm" }, r.name), sub2));
+  } };
+  const cols = [nameCol, { k: "status", t: "Status", f: (r) => statusCell(r.status) }, ...metricCols(plat === "google" ? "Conversões" : "Resultados")];
+  holder.append(dataTable(cols, rows, { id: `${plat}-${level}`, total: sumRows, rowClass: (r) => (r.spend > 0 && !r.conversions ? "warnrow" : "") }));
+}
+function emptyPlat(plat) {
+  return el("div", { class: "empty" }, el("strong", {}, `Sem dados do ${plat === "google" ? "Google Ads" : "Meta"} para este cliente`),
+    plat === "google" ? "Conecte o Google Ads na Ficha e integrações: gere o script e cole na conta do cliente." : "Preencha a conta de anúncios Meta na Ficha. Os dados chegam pela conexão do Meta.");
+}
+
+// ---------- Análises por dimensão ----------
+const AGE = { AGE_RANGE_18_24: "18 a 24", AGE_RANGE_25_34: "25 a 34", AGE_RANGE_35_44: "35 a 44", AGE_RANGE_45_54: "45 a 54", AGE_RANGE_55_64: "55 a 64", AGE_RANGE_65_UP: "65 ou mais", AGE_RANGE_UNDETERMINED: "Indefinida" };
+const GENDER = { MALE: "Homens", FEMALE: "Mulheres", UNDETERMINED: "Indefinido", male: "homens", female: "mulheres", unknown: "indefinido" };
+const DEVICE = { MOBILE: "Celular", DESKTOP: "Computador", TABLET: "Tablet", CONNECTED_TV: "TV", OTHER: "Outros" };
+const MATCH = { EXACT: "Exata", PHRASE: "Frase", BROAD: "Ampla" };
+const PERF = { BEST: "Melhor", GOOD: "Boa", LOW: "Baixa", LEARNING: "Aprendendo", PENDING: "Pendente", UNKNOWN: "Sem nota", UNSPECIFIED: "Sem nota" };
+const TERMST = { ADDED: "Adicionado como palavra", EXCLUDED: "Negativado", ADDED_EXCLUDED: "Adicionado e negativado", NONE: "Não adicionado" };
+const ext = (r) => { try { return r.extra ? JSON.parse(r.extra) : {}; } catch { return {}; } };
+const DIMS = {
+  "meta/publico-idade": { dim: "age_gender", t: "Idade e gênero", label: (r) => { const [a, g] = r.key.split("|"); return `${a} anos, ${GENDER[g] || g}`; } },
+  "meta/publico-posicionamento": { dim: "placement", t: "Posicionamento", label: (r) => r.label.replace(/_/g, " ") },
+  "meta/publico-regiao": { dim: "region", t: "Região" },
+  "google/palavras": { dim: "keyword", t: "Palavras-chave", extraCols: [
+    { k: "match", t: "Correspondência", f: (r) => MATCH[ext(r).m] || ext(r).m || "" },
+    { k: "qs", t: "Índice de qualidade", num: true, f: (r) => (ext(r).q ? el("span", { class: ext(r).q <= 4 ? "over" : "" }, String(ext(r).q)) : "sem nota") },
+    { k: "grp", t: "Grupo", f: (r) => ext(r).g || "" }] },
+  "google/termos": { dim: "search_term", t: "Termos de pesquisa", extraCols: [{ k: "tst", t: "Situação", f: (r) => TERMST[ext(r).s] || ext(r).s || "" }, { k: "grp", t: "Grupo", f: (r) => ext(r).g || "" }] },
+  "google/titulos": { dim: "asset", t: "Títulos e descrições", extraCols: [{ k: "tipo", t: "Tipo", f: (r) => (ext(r).t === "HEADLINE" ? "Título" : ext(r).t === "DESCRIPTION" ? "Descrição" : ext(r).t || "") }, { k: "perf", t: "Desempenho no Google", f: (r) => PERF[ext(r).p] || ext(r).p || "" }] },
+  "google/publico-idade": { dim: "age", t: "Idade", label: (r) => AGE[r.key] || r.key },
+  "google/publico-genero": { dim: "gender", t: "Gênero", label: (r) => GENDER[r.key] || r.key },
+  "google/publico-dispositivo": { dim: "device", t: "Dispositivo", label: (r) => DEVICE[r.key] || r.key },
+  "google/publico-horario": { dim: "hour", t: "Horário", label: (r) => `${String(r.key).padStart(2, "0")}h`, sortDefault: "hourk" },
+  "google/publico-regiao": { dim: "region", t: "Região", label: (r) => r.label.split(",")[0] },
+};
+async function drawDim(view, plat, cfg) {
+  const holder = el("div"); view.append(holder);
+  let r;
+  try { r = await api(`/api/clients/${state.id}/dims?${qs({ platform: plat, dim: cfg.dim })}`); } catch (e) { holder.append(el("div", { class: "empty" }, e.message)); return; }
+  if (!r.linhas.length) {
+    const tem = r.disponiveis.length;
+    holder.append(el("div", { class: "empty" }, el("strong", {}, `${cfg.t}: sem dados ainda`),
+      plat === "google" ? (tem ? "Nada no período escolhido." : "Chega na próxima execução do script do Google Ads, depois de colar a versão nova (Ficha e integrações).") : "Chega com a conexão do Meta. Enquanto isso, eu carrego manualmente quando você pedir."));
+    return;
+  }
+  const rows = r.linhas.map((x) => derive({ ...x, name: cfg.label ? cfg.label(x) : x.label, hourk: Number(x.key) }));
+  const tot = sumRows(rows), avgCpa = tot.conversions ? tot.spend / tot.conversions : null;
+  for (const x of rows) { x.share = tot.spend ? x.spend / tot.spend : 0; x.over = avgCpa && x.cpa ? x.cpa > avgCpa * 1.3 : false; }
+  const semRes = rows.filter((x) => x.spend > 0 && !x.conversions);
+  const gasto = semRes.reduce((t, x) => t + x.spend, 0);
+  holder.append(el("div", { class: "bar" },
+    el("span", { class: "count" }, `${rows.length} itens no período`),
+    gasto > 0 ? el("span", { class: "alert" }, `${brl(gasto)} em ${semRes.length} itens sem nenhum resultado`) : null,
+    avgCpa ? el("span", { class: "count" }, `Custo médio por resultado ${brl(avgCpa)}`) : null));
+  const nameCol = { k: "name", t: cfg.t.replace(/s$/, ""), f: (x) => el("div", { class: "namecell" }, el("div", {}, el("span", { class: "nm" }, x.name), (() => { const u = el("u", { class: "share" }); u.style.setProperty("--w", `${Math.max(1, x.share * 100)}%`); return u; })())) };
+  holder.append(dataTable([nameCol, ...(cfg.extraCols || []), ...metricCols(plat === "google" ? "Conversões" : "Resultados")], rows, { id: `dim-${plat}-${cfg.dim}`, total: sumRows, sortDefault: cfg.sortDefault, rowClass: (x) => (x.spend > 0 && !x.conversions ? "warnrow" : "") }));
+}
+
+// ---------- Inteligência: diagnóstico da conta ----------
+async function drawIntel(view) {
+  const holder = el("div", { class: "intel" }); view.append(holder);
+  const [meta, google, crs, kw, terms] = await Promise.all([loadTree("meta").catch(() => null), loadTree("google").catch(() => null),
+    api(`/api/clients/${state.id}/creatives?${qs({ platform: "meta" })}`).catch(() => null),
+    api(`/api/clients/${state.id}/dims?${qs({ platform: "google", dim: "keyword" })}`).catch(() => null),
+    api(`/api/clients/${state.id}/dims?${qs({ platform: "google", dim: "search_term" })}`).catch(() => null)]);
+  const blocks = [];
+  const card = (title, note, rows, cols, id) => el("section", { class: "diag" }, el("h2", {}, title), el("p", { class: "note" }, note), dataTable(cols, rows, { id, total: sumRows, empty: "Nada aqui no período. Bom sinal." }));
+  const adName = (plat) => ({ k: "name", t: "Anúncio", f: (r) => el("div", { class: "namecell" }, plat === "meta" && r.has_thumb ? el("img", { class: "mini", src: `/media/${state.id}/meta/${encodeURIComponent(r.k)}`, alt: "", loading: "lazy" }) : null, el("div", {}, el("span", { class: "nm" }, r.name), el("span", { class: "cp" }, `${r.camp?.name || ""} / ${r.set?.name || ""}`))) });
+  for (const [plat, ents] of [["meta", meta], ["google", google]]) {
+    if (!ents || !ents.ad.size) continue;
+    const ads = [...ents.ad.values()].filter((a) => a.spend > 0);
+    const ref = (a) => a.camp?.cpa || null;
+    const waste = ads.filter((a) => !a.conversions && a.spend >= Math.max(30, (ref(a) || 0) * 1.5)).sort((a, b) => b.spend - a.spend);
+    const expensive = ads.filter((a) => a.conversions && ref(a) && a.cpa > ref(a) * 1.5 && a.spend >= 50).sort((a, b) => b.spend - a.spend);
+    const nome = plat === "meta" ? "Meta" : "Google";
+    blocks.push(card(`${nome}: anúncios consumindo sem resultado`, `${brl(waste.reduce((t, a) => t + a.spend, 0))} no período sem nenhum resultado. Critério: gastou pelo menos R$ 30 e mais de 1,5 vez o custo por resultado da própria campanha.`, waste, [adName(plat), { k: "status", t: "Status", f: (r) => statusCell(r.status) }, ...metricCols()], `w-${plat}`));
+    blocks.push(card(`${nome}: anúncios com custo bem acima da campanha`, "Custo por resultado mais de 50% acima da média da campanha onde rodam.", expensive, [adName(plat), { k: "status", t: "Status", f: (r) => statusCell(r.status) }, ...metricCols()], `e-${plat}`));
+  }
+  if (crs && crs.criativos.length) {
+    const val = crs.criativos.filter((x) => x.situacao === "validado");
+    blocks.push(el("section", { class: "diag" }, el("h2", {}, `Meta: ${val.length} criativos validados para escalar ou replicar`), el("p", { class: "note" }, "Pelo menos 14 dias no ar, 3 resultados ou mais e custo dentro da referência."),
+      val.length ? el("div", { class: "grid-cr small" }, val.slice(0, 12).map((x) => creativeCard(x, "meta", crs.teto))) : el("p", { class: "dim" }, "Nenhum ainda.")));
+  }
+  if (terms && terms.linhas.length) {
+    const neg = terms.linhas.map((x) => derive({ ...x, name: x.label })).filter((x) => !x.conversions && x.clicks >= 3 && ext(x).s === "NONE").sort((a, b) => b.spend - a.spend);
+    blocks.push(card("Google: termos de pesquisa candidatos a negativar", "Termos com 3 cliques ou mais, nenhuma conversão e que ainda não viraram palavra nem negativa.", neg, [{ k: "name", t: "Termo", f: (r) => el("span", { class: "nm" }, r.name) }, { k: "grp", t: "Grupo", f: (r) => ext(r).g || "" }, ...metricCols("Conversões")], "neg"));
+  }
+  if (kw && kw.linhas.length) {
+    const low = kw.linhas.map((x) => derive({ ...x, name: x.label })).filter((x) => ext(x).q && ext(x).q <= 4 && x.spend > 0).sort((a, b) => b.spend - a.spend);
+    blocks.push(card("Google: palavras-chave com índice de qualidade baixo", "Nota 4 ou menor: o Google cobra mais caro por clique. Revisar anúncio e página de destino.", low, [{ k: "name", t: "Palavra-chave", f: (r) => el("span", { class: "nm" }, r.name) }, { k: "qs", t: "Índice", num: true, f: (r) => String(ext(r).q) }, ...metricCols("Conversões")], "qs"));
+  }
+  holder.append(...(blocks.length ? blocks : [el("div", { class: "empty" }, el("strong", {}, "Sem dados para diagnosticar"), "Conecte as contas de anúncio na Ficha.")]));
+}
+
+// ---------- Visão da agência (todas as contas) ----------
+async function renderAgency() {
+  stopLive();
+  const stage = $("#stage"), view = el("div", { class: "view" });
+  const titles = { resumo: "Resumo da agência", clientes: "Clientes", alertas: "Alertas" };
+  stage.replaceChildren(el("header", { class: "head" }, el("div", {}, el("div", { class: "crumbs" }, "SI Digital / Todas as contas"), el("h1", {}, titles[state.sec] || "Resumo da agência")), periodBar(() => renderAgency())), view);
+  let d;
+  try { d = await api(`/api/overview?${qs()}`); } catch (e) { view.append(el("div", { class: "empty" }, e.message)); return; }
+  const byC = new Map(d.clientes.map((c) => [c.id, { ...c, meta: null, google: null, prev: { spend: 0, conversions: 0 }, spend: 0, impressions: 0, clicks: 0, conversions: 0, ativos: 0 }]));
+  for (const r of d.atual) { const c = byC.get(r.client_id); if (!c) continue; c[r.platform] = r; for (const k of ["spend", "impressions", "clicks", "conversions"]) c[k] += r[k] || 0; }
+  for (const r of d.anterior) { const c = byC.get(r.client_id); if (!c) continue; c.prev.spend += r.spend || 0; c.prev.conversions += r.conversions || 0; }
+  for (const r of d.anuncios) { const c = byC.get(r.client_id); if (c) c.ativos += r.ativos || 0; }
+  const rows = [...byC.values()].map((c) => derive(Object.assign(c, { var: c.prev.spend ? (c.spend - c.prev.spend) / c.prev.spend : null, pcpa: c.prev.conversions ? c.prev.spend / c.prev.conversions : null })));
+  for (const c of rows) c.over = c.cpa && c.pcpa ? c.cpa > c.pcpa * 1.3 : false;
+  const tot = sumRows(rows), ptot = rows.reduce((t, c) => ({ spend: t.spend + c.prev.spend, conversions: t.conversions + c.prev.conversions }), { spend: 0, conversions: 0 });
+  const ativos = d.clientes.filter((c) => c.status === "ativo");
+  const fee = ativos.reduce((t, c) => t + (c.monthly_fee || 0), 0);
+  const clientCol = { k: "name", t: "Cliente", f: (c) => el("div", {}, el("a", { class: "nm", href: `#/c/${c.id}/geral` }, c.name), el("span", { class: "cp" }, [c.meta ? "Meta" : null, c.google ? "Google" : null].filter(Boolean).join(" e ") || "sem dados no período")) };
+  const table = dataTable([clientCol, { k: "ativos", t: "Anúncios ativos", num: true, f: (c) => nf.format(c.ativos) }, ...metricCols(),
+    { k: "var", t: "Investimento x anterior", num: true, f: (c) => (c.var === null ? "" : el("span", { class: c.var > 0 ? "" : "over" }, `${c.var > 0 ? "+" : ""}${Math.round(c.var * 100)}%`)) },
+    { k: "monthly_fee", t: "Fee mensal", num: true, f: (c) => (c.monthly_fee ? brl(c.monthly_fee, 0) : "sem fee") }], rows, { id: "agencia", total: sumRows, rowClass: (c) => (c.spend > 0 && !c.conversions ? "warnrow" : "") });
+  if (state.sec === "clientes") { view.append(table); return; }
+  if (state.sec === "alertas") {
+    const al = [];
+    for (const c of rows) {
+      if (c.status !== "ativo") continue;
+      if (!c.meta && !c.google) al.push([c, "Sem dados de anúncio no período. Verifique a conexão das contas ou se as campanhas estão rodando."]);
+      if (c.spend > 0 && !c.conversions) al.push([c, `Investiu ${brl(c.spend)} sem nenhum resultado no período.`]);
+      if (c.over) al.push([c, `Custo por resultado subiu de ${brl(c.pcpa)} para ${brl(c.cpa)} em relação ao período anterior.`]);
+      if (!c.monthly_fee) al.push([c, "Fee mensal não preenchido na Ficha."]);
+    }
+    view.append(al.length ? el("ul", { class: "alerts" }, al.map(([c, t]) => el("li", {}, el("a", { href: `#/c/${c.id}/geral` }, c.name), el("span", {}, t)))) : el("div", { class: "empty" }, el("strong", {}, "Nenhum alerta"), "Tudo dentro do esperado no período."));
+    return;
+  }
+  view.append(el("section", { class: "totals" },
+    el("div", { class: "fig" }, el("div", { class: "v big" }, brl(tot.spend, 0)), el("div", { class: "k" }, "investidos em todas as contas ", delta(tot.spend, ptot.spend))),
+    el("div", { class: "fig" }, el("div", { class: "v big" }, nf.format(Math.round(tot.conversions))), el("div", { class: "k" }, "resultados ", delta(tot.conversions, ptot.conversions))),
+    el("div", { class: "fig" }, el("div", { class: "v big" }, brl(fee, 0)), el("div", { class: "k" }, `fee mensal de ${ativos.length} clientes ativos`))),
+    el("section", { class: "block" }, el("h2", {}, "Contas no período"), table));
+}
+
 // ---------- Visão geral ----------
 async function drawOverview(view) {
   const body = el("div");
-  view.append(periodBar(() => drawClient("geral")), body);
+  view.append(body);
   let d, crs;
   try {
     [d, crs] = await Promise.all([api(`/api/clients/${state.id}/overview?${qs()}`), api(`/api/clients/${state.id}/creatives?${qs({ platform: "meta" })}`).catch(() => null)]);
@@ -188,7 +429,7 @@ async function drawOverview(view) {
   if (crs && crs.criativos.length) {
     const top = crs.criativos.filter((x) => x.spend > 0).slice(0, 6);
     if (top.length) body.append(el("section", { class: "block" },
-      el("div", { class: "block-head" }, el("h2", {}, "Criativos que mais investiram no Meta"), el("button", { class: "link", type: "button", onclick: () => go(state.id, "criativos") }, "Ver todos os criativos")),
+      el("div", { class: "block-head" }, el("h2", {}, "Criativos que mais investiram no Meta"), el("button", { class: "link", type: "button", onclick: () => navTo("meta/criativos") }, "Ver todos os criativos")),
       el("div", { class: "grid-cr small" }, top.map((x) => creativeCard(x, "meta", crs.teto)))));
   }
 }
@@ -261,7 +502,7 @@ async function drawCreatives(view) {
   const holder = el("div");
   const platSeg = el("div", { class: "seg", role: "group", "aria-label": "Plataforma" },
     ["meta", "google"].map((p) => el("button", { type: "button", "aria-pressed": String(state.crPlat === p), onclick: () => { state.crPlat = p; drawClient("criativos"); } }, PLAT[p])));
-  view.append(el("div", { class: "bar" }, platSeg), periodBar(() => drawClient("criativos")), holder);
+  view.append(holder);
   let r;
   try { r = await api(`/api/clients/${state.id}/creatives?${qs({ platform: state.crPlat })}`); }
   catch (e) { holder.append(el("div", { class: "empty" }, el("strong", {}, "Não foi possível carregar"), e.message)); return; }
@@ -432,8 +673,11 @@ function googleLink(c) {
 document.addEventListener("DOMContentLoaded", async () => {
   try { const me = await api("/api/me"); $("#who").textContent = me.email; }
   catch { $("#stage").replaceChildren(el("div", { class: "empty" }, el("strong", {}, "Sem acesso"), "Sua sessão expirou. Recarregue a página para entrar de novo.")); return; }
-  $("#busca").addEventListener("input", (e) => { state.busca = e.target.value; drawRail(); });
-  $("#novo").addEventListener("click", () => { location.hash = "#/c/novo"; });
+  $("#conta").addEventListener("click", () => { const p = $("#conta-painel"); p.hidden = !p.hidden; $("#conta").setAttribute("aria-expanded", String(!p.hidden)); if (!p.hidden) $("#busca").focus(); });
+  $("#busca").addEventListener("input", (e) => { state.busca = e.target.value; drawPicker(); });
+  $("#novo").addEventListener("click", () => { closePicker(); location.hash = "#/c/novo"; });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePicker(); });
+  document.addEventListener("click", (e) => { if (!$("#conta-painel").hidden && !e.target.closest(".picker")) closePicker(); });
   window.addEventListener("hashchange", route);
   await loadClients();
   route();

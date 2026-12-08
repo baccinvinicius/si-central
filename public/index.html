@@ -12,19 +12,28 @@
 </head>
 <body>
 <canvas id="cosmos" aria-hidden="true"></canvas>
+<header class="topbar">
+  <a class="mark" href="#/" aria-label="SI Digital, resumo de todas as contas">
+    <span class="mark-sun"></span>
+    <span class="mark-name">SI Digital<small>central de operação</small></span>
+  </a>
+  <div class="picker">
+    <button class="conta" id="conta" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="conta-painel">
+      <span class="conta-txt"><b id="conta-nome">Todas as contas</b><small id="conta-sub"></small></span>
+      <span class="chev" aria-hidden="true"></span>
+    </button>
+    <div class="conta-painel" id="conta-painel" hidden>
+      <input class="rail-search" id="busca" type="search" placeholder="Buscar cliente" autocomplete="off" aria-label="Buscar cliente">
+      <ul class="conta-lista" id="conta-lista"></ul>
+      <button class="rail-new" id="novo" type="button">Cadastrar cliente</button>
+    </div>
+  </div>
+</header>
 <div class="shell">
-  <nav class="rail" aria-label="Clientes">
-    <a class="mark" href="#/" aria-label="Central SI Digital, início">
-      <span class="mark-sun"></span>
-      <span class="mark-name">SI Digital<small>central de operação</small></span>
-    </a>
-    <input class="rail-search" id="busca" type="search" placeholder="Buscar cliente" autocomplete="off" aria-label="Buscar cliente">
-    <ul class="rail-list" id="lista"></ul>
-    <button class="rail-new" id="novo" type="button">Cadastrar cliente</button>
-    <div class="rail-who" id="who"></div>
-  </nav>
+  <nav class="side" id="side" aria-label="Menu"></nav>
   <main class="stage" id="stage" tabindex="-1"></main>
 </div>
+<div class="foot" id="who"></div>
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/cosmos.js" defer></script>
 <script src="/app.js" defer></script>

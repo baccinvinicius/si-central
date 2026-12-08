@@ -92,6 +92,24 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
     SELECT client_id, agency_id, 'meta', date, SUM(spend), SUM(impressions), SUM(clicks) FROM stats_daily
     WHERE client_id = ? AND platform = 'meta' AND level = 'campaign' AND date BETWEEN ? AND ? GROUP BY date
     ON CONFLICT (client_id, platform, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks`).bind(clientId, since, until));
+  // Públicos: idade e gênero, posicionamento e região, por semana
+  const dims: unknown[][] = [];
+  const brk: [string, string, (r: any) => [string, string]][] = [
+    ["age_gender", "age,gender", (r) => [`${r.age}|${r.gender}`, `${r.age} ${r.gender}`]],
+    ["placement", "publisher_platform,platform_position", (r) => [`${r.publisher_platform}|${r.platform_position}`, `${r.publisher_platform} ${r.platform_position}`]],
+    ["region", "region", (r) => [String(r.region), String(r.region)]],
+  ];
+  for (const [dim, b, key] of brk) {
+    try {
+      const rows = await graph(env, `${act}/insights`, { level: "account", time_increment: "7", breakdowns: b, time_range: JSON.stringify({ since, until }), limit: "500", fields: "spend,impressions,clicks,actions" });
+      for (const r of rows) { const [k, l] = key(r); dims.push([dim, k, l, null, r.date_start, Number(r.spend || 0), Number(r.impressions || 0), Number(r.clicks || 0), sumActions(r.actions)]); }
+    } catch (e) { console.error("meta breakdown", dim, e); }
+  }
+  const dsql = `INSERT INTO dims (client_id, agency_id, platform, dim, key, label, extra, period, spend, impressions, clicks, conversions)
+    SELECT ?, ?, 'meta', json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'),
+      json_extract(value,'$[5]'), json_extract(value,'$[6]'), json_extract(value,'$[7]'), json_extract(value,'$[8]') FROM json_each(?) WHERE true
+    ON CONFLICT (client_id, platform, dim, key, period) DO UPDATE SET label=excluded.label, spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions`;
+  for (let i = 0; i < dims.length; i += 1000) stmts.push(env.DB.prepare(dsql).bind(clientId, agencyId, JSON.stringify(dims.slice(i, i + 1000))));
   stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?, ?, 'meta', ?)").bind(clientId, agencyId, adRows.length));
   await env.DB.batch(stmts);
   return { linhas: adRows.length };

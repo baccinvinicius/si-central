@@ -392,6 +392,46 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     return json({ anuncios: ads.results, diario: daily.results, teto: ceiling, teto_estimado: estimado });
   }
 
+  // Painel da agência: todos os clientes no período, com o período anterior
+  if (p === "/api/overview" && m === "GET") {
+    const since = url.searchParams.get("since") || "", until = url.searchParams.get("until") || "";
+    if (!DATE_RE.test(since) || !DATE_RE.test(until) || since > until) return fail(400, "Período inválido");
+    const days = Math.round((Date.parse(until) - Date.parse(since)) / 86400000) + 1;
+    const pu = new Date(Date.parse(since) - 86400000).toISOString().slice(0, 10);
+    const ps = new Date(Date.parse(since) - days * 86400000).toISOString().slice(0, 10);
+    const q = (a: string, b: string) => env.DB.prepare(`SELECT d.client_id, d.platform, SUM(d.spend) spend, SUM(d.impressions) impressions, SUM(d.clicks) clicks, SUM(d.conversions) conversions
+      FROM stats_daily d JOIN clients c ON c.id = d.client_id WHERE c.agency_id = ?${scope.replace("id", "c.id")} AND d.level = 'campaign' AND d.date BETWEEN ? AND ? GROUP BY d.client_id, d.platform`).bind(u.agency_id, ...scopeArgs, a, b).all();
+    const [cur, prev, ads, cl] = await Promise.all([q(since, until), q(ps, pu),
+      env.DB.prepare(`SELECT e.client_id, e.platform, SUM(CASE WHEN e.status IN ('ACTIVE','ENABLED') THEN 1 ELSE 0 END) ativos, COUNT(*) total FROM entities e JOIN clients c ON c.id = e.client_id WHERE c.agency_id = ? AND e.level = 'ad' GROUP BY e.client_id, e.platform`).bind(u.agency_id).all(),
+      env.DB.prepare(`SELECT id, name, segment, status, monthly_fee, start_date, meta_ad_account, google_ads_id FROM clients WHERE agency_id = ?${scope} ORDER BY name COLLATE NOCASE`).bind(u.agency_id, ...scopeArgs).all()]);
+    return json({ clientes: cl.results, atual: cur.results, anterior: prev.results, anuncios: ads.results });
+  }
+
+  // Estrutura completa da plataforma no período: campanhas, conjuntos ou grupos e anúncios
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/(tree|dims)$/);
+  if (mm && m === "GET") {
+    const clientId = mm[1];
+    const owner = await env.DB.prepare(`SELECT id FROM clients WHERE id = ? AND agency_id = ?${scope}`).bind(clientId, u.agency_id, ...scopeArgs).first();
+    if (!owner) return fail(404, "Cliente não encontrado");
+    const since = url.searchParams.get("since") || "", until = url.searchParams.get("until") || "";
+    if (!DATE_RE.test(since) || !DATE_RE.test(until) || since > until) return fail(400, "Período inválido");
+    const platform = url.searchParams.get("platform") === "google" ? "google" : "meta";
+    if (mm[2] === "dims") {
+      const dim = url.searchParams.get("dim") || "";
+      if (!/^[a-z_]{2,20}$/.test(dim)) return fail(400, "Análise inválida");
+      const r = await env.DB.prepare(`SELECT key, MAX(label) label, MAX(extra) extra, SUM(spend) spend, SUM(impressions) impressions, SUM(clicks) clicks, SUM(conversions) conversions, MIN(period) first, MAX(period) last
+        FROM dims WHERE client_id = ? AND platform = ? AND dim = ? AND period BETWEEN date(?, '-6 days') AND ? GROUP BY key ORDER BY spend DESC, impressions DESC LIMIT 2000`).bind(clientId, platform, dim, since, until).all();
+      const avail = await env.DB.prepare("SELECT dim, COUNT(DISTINCT key) n, MAX(period) last FROM dims WHERE client_id = ? AND platform = ? GROUP BY dim").bind(clientId, platform).all();
+      return json({ linhas: r.results, disponiveis: avail.results });
+    }
+    const agg = (level: string) => env.DB.prepare(`SELECT external_id id, SUM(spend) spend, SUM(impressions) impressions, SUM(clicks) clicks, SUM(conversions) conversions,
+        COUNT(DISTINCT CASE WHEN spend > 0 THEN date END) dias FROM stats_daily WHERE client_id = ? AND platform = ? AND level = ? AND date BETWEEN ? AND ? GROUP BY external_id`).bind(clientId, platform, level, since, until).all();
+    const life = env.DB.prepare(`SELECT external_id id, SUM(spend) spend, SUM(conversions) conversions, MIN(date) first, MAX(date) last FROM stats_daily WHERE client_id = ? AND platform = ? AND level = 'ad' GROUP BY external_id`).bind(clientId, platform).all();
+    const ents = env.DB.prepare(`SELECT level, external_id id, parent_id parent, name, status, kind, url, created_time, COALESCE(creative_key, external_id) k, CASE WHEN thumb IS NOT NULL THEN 1 ELSE 0 END has_thumb FROM entities WHERE client_id = ? AND platform = ?`).bind(clientId, platform).all();
+    const [ads, camps, lf, en] = await Promise.all([agg("ad"), agg("campaign"), life, ents]);
+    return json({ entidades: en.results, anuncios: ads.results, campanhas: camps.results, historico: lf.results });
+  }
+
   // Importação em lote feita pelo administrador (estrutura, miniaturas e métricas por dia)
   mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/import$/);
   if (mm && m === "POST") {
@@ -483,9 +523,24 @@ async function importBundle(env: Env, clientId: string, agencyId: string, platfo
     ns += list.length;
     for (let i = 0; i < list.length; i += 1500) stmts.push(env.DB.prepare(st).bind(clientId, agencyId, platform, level, JSON.stringify(list.slice(i, i + 1500))));
   }
+  if (Array.isArray(b.dims)) { stmts.push(...dimStatements(env, clientId, agencyId, platform, b.dims)); ns += b.dims.length; }
   stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?, ?, ?, ?)").bind(clientId, agencyId, platform, ns));
   await env.DB.batch(stmts);
   return { entidades: ne, linhas: ns };
+}
+
+// rows: [dim, key, label, extra, period(YYYY-MM-DD), spend, impressions, clicks, conversions]
+function dimStatements(env: Env, clientId: string, agencyId: string, platform: string, rows: any[]): D1PreparedStatement[] {
+  const clean = rows.filter((r) => Array.isArray(r) && /^[a-z_]{2,20}$/.test(String(r[0])) && r[1] != null && DATE_RE.test(String(r[4])))
+    .map((r) => [String(r[0]), String(r[1]).slice(0, 300), String(r[2] ?? r[1]).slice(0, 500), r[3] == null ? null : (typeof r[3] === "string" ? r[3] : JSON.stringify(r[3])).slice(0, 1000), String(r[4]),
+      Number(r[5]) || 0, Math.round(Number(r[6]) || 0), Math.round(Number(r[7]) || 0), Number(r[8]) || 0]);
+  const sql = `INSERT INTO dims (client_id, agency_id, platform, dim, key, label, extra, period, spend, impressions, clicks, conversions)
+    SELECT ?, ?, ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'),
+      json_extract(value,'$[5]'), json_extract(value,'$[6]'), json_extract(value,'$[7]'), json_extract(value,'$[8]') FROM json_each(?) WHERE true
+    ON CONFLICT (client_id, platform, dim, key, period) DO UPDATE SET label=excluded.label, extra=excluded.extra, spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions`;
+  const out: D1PreparedStatement[] = [];
+  for (let i = 0; i < clean.length; i += 1000) out.push(env.DB.prepare(sql).bind(clientId, agencyId, platform, JSON.stringify(clean.slice(i, i + 1000))));
+  return out;
 }
 
 // ---------- Recebimento do Google Ads (fora do Access, assinado por HMAC) ----------
@@ -497,8 +552,19 @@ function sameText(a: string, b: string): boolean {
 }
 const ID_RE = /^[0-9A-Za-z_-]{1,60}$/;
 
-async function hookGoogle(req: Request, env: Env, clientId: string): Promise<Response> {
+async function hookGoogle(req: Request, env: Env, clientId: string, sub?: string): Promise<Response> {
   const deny = () => new Response("negado", { status: 401 });
+  if (sub === "/code") {
+    if (req.method !== "GET") return deny();
+    const integ = await env.DB.prepare("SELECT secret FROM integrations WHERE client_id = ? AND platform = 'google'").bind(clientId).first<{ secret: string }>();
+    if (!integ) return deny();
+    const ts = req.headers.get("X-SI-Ts") || "";
+    if (!/^\d{10}$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 900) return deny();
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(integ.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const expected = hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${ts}.code`)));
+    if (!sameText(expected, (req.headers.get("X-SI-Sig") || "").toLowerCase())) return deny();
+    return new Response(GOOGLE_CODE, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
   if (req.method !== "POST") return deny();
   const integ = await env.DB.prepare("SELECT i.secret, i.agency_id FROM integrations i WHERE i.client_id = ? AND i.platform = 'google'").bind(clientId).first<{ secret: string; agency_id: string }>();
   if (!integ) return deny();
@@ -549,6 +615,12 @@ async function hookGoogle(req: Request, env: Env, clientId: string): Promise<Res
       FROM json_each(?) WHERE true
       ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
     for (let i = 0; i < rows.length; i += 1500) stmts.push(env.DB.prepare(sql).bind(clientId, ag, level, JSON.stringify(rows.slice(i, i + 1500))));
+  } else if (data.kind === "dims") {
+    const list = Array.isArray(data.rows) ? data.rows : [];
+    if (list.length > 6000) return new Response("lote grande demais", { status: 400 });
+    stmts.push(...dimStatements(env, clientId, ag, "google", list));
+  } else if (data.kind === "erro") {
+    console.error("script google", clientId, String(data.msg || "").slice(0, 500));
   } else if (data.kind === "done") {
     // Série diária da conta e resumo por anúncio, usados pela visão atual
     stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks)
@@ -576,72 +648,106 @@ async function hookGoogle(req: Request, env: Env, clientId: string): Promise<Res
 function googleScript(origin: string, clientId: string, secret: string): string {
   return `// Central SI Digital: envia os dados desta conta do Google Ads para a central.
 // Programe para rodar diariamente. Não compartilhe este script: ele contém a chave do cliente.
+// O código de coleta vem da central a cada execução, então melhorias chegam sem colar de novo.
 var CENTRAL = '${origin}/hook/google/${clientId}';
 var CHAVE = '${secret}';
-var DIAS = 90;
 
 function main() {
+  var ts = String(Math.floor(Date.now() / 1000));
+  var r = UrlFetchApp.fetch(CENTRAL + '/code', { method: 'get', headers: { 'X-SI-Ts': ts, 'X-SI-Sig': assinar(ts + '.code') }, muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) throw new Error('A central recusou o acesso (' + r.getResponseCode() + ')');
+  (0, eval)(r.getContentText());
+  executar();
+}
+
+function assinar(texto) {
+  var bytes = Utilities.computeHmacSha256Signature(texto, CHAVE, Utilities.Charset.UTF_8);
+  return bytes.map(function (b) { var h = (b & 255).toString(16); return h.length === 1 ? '0' + h : h; }).join('');
+}
+`;
+}
+
+// Código de coleta servido ao script do Google Ads (roda dentro do Google Ads, só leitura)
+const GOOGLE_CODE = String.raw`
+var DIAS = 90;
+function executar() {
   var conta = AdsApp.currentAccount();
   var tz = conta.getTimeZone();
   var hoje = new Date();
-  var inicio = new Date(hoje.getTime() - DIAS * 86400000);
-  var de = Utilities.formatDate(inicio, tz, 'yyyy-MM-dd');
+  var de = Utilities.formatDate(new Date(hoje.getTime() - DIAS * 86400000), tz, 'yyyy-MM-dd');
   var ate = Utilities.formatDate(hoje, tz, 'yyyy-MM-dd');
   var periodo = " segments.date BETWEEN '" + de + "' AND '" + ate + "'";
-
-  var campanhas = {}, grupos = {}, anuncios = {};
-  var rc = [], ra = [];
+  var campanhas = {}, grupos = {}, anuncios = {}, rc = [], ra = [];
+  var n = function (v) { return Number(v || 0); };
+  var met = function (m) { return [n(m.costMicros) / 1e6, n(m.impressions), n(m.clicks), n(m.conversions)]; };
 
   var it = AdsApp.search("SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, segments.date, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value FROM campaign WHERE" + periodo + " AND metrics.impressions > 0");
-  while (it.hasNext()) {
-    var r = it.next();
-    campanhas[r.campaign.id] = [String(r.campaign.id), null, r.campaign.name, r.campaign.status, r.campaign.advertisingChannelType, null];
-    rc.push([String(r.campaign.id), r.segments.date, Number(r.metrics.costMicros || 0) / 1e6, Number(r.metrics.impressions || 0), Number(r.metrics.clicks || 0), Number(r.metrics.conversions || 0), Number(r.metrics.conversionsValue || 0)]);
-  }
+  while (it.hasNext()) { var r = it.next(); campanhas[r.campaign.id] = [String(r.campaign.id), null, r.campaign.name, r.campaign.status, r.campaign.advertisingChannelType, null];
+    rc.push([String(r.campaign.id), r.segments.date].concat(met(r.metrics)).concat([n(r.metrics.conversionsValue)])); }
   it = AdsApp.search("SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type FROM campaign WHERE campaign.status != 'REMOVED'");
   while (it.hasNext()) { var c = it.next(); campanhas[c.campaign.id] = [String(c.campaign.id), null, c.campaign.name, c.campaign.status, c.campaign.advertisingChannelType, null]; }
-
   it = AdsApp.search("SELECT ad_group.id, ad_group.name, ad_group.status, campaign.id FROM ad_group WHERE campaign.status != 'REMOVED' AND ad_group.status != 'REMOVED'");
   while (it.hasNext()) { var g = it.next(); grupos[g.adGroup.id] = [String(g.adGroup.id), String(g.campaign.id), g.adGroup.name, g.adGroup.status, null, null]; }
-
   it = AdsApp.search("SELECT ad_group.id, ad_group.name, ad_group.status, campaign.id, ad_group_ad.ad.id, ad_group_ad.ad.name, ad_group_ad.ad.type, ad_group_ad.status, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines, segments.date, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value FROM ad_group_ad WHERE" + periodo + " AND metrics.impressions > 0");
-  while (it.hasNext()) {
-    var a = it.next();
-    var id = a.adGroup.id + '_' + a.adGroupAd.ad.id;
+  while (it.hasNext()) { var a = it.next(); var id = a.adGroup.id + '_' + a.adGroupAd.ad.id;
     if (!grupos[a.adGroup.id]) grupos[a.adGroup.id] = [String(a.adGroup.id), String(a.campaign.id), a.adGroup.name, a.adGroup.status, null, null];
-    anuncios[id] = linhaAnuncio(id, a);
-    ra.push([id, a.segments.date, Number(a.metrics.costMicros || 0) / 1e6, Number(a.metrics.impressions || 0), Number(a.metrics.clicks || 0), Number(a.metrics.conversions || 0), Number(a.metrics.conversionsValue || 0)]);
-  }
+    anuncios[id] = linhaAnuncio(id, a); ra.push([id, a.segments.date].concat(met(a.metrics)).concat([n(a.metrics.conversionsValue)])); }
   it = AdsApp.search("SELECT ad_group.id, campaign.id, ad_group_ad.ad.id, ad_group_ad.ad.name, ad_group_ad.ad.type, ad_group_ad.status, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines FROM ad_group_ad WHERE campaign.status != 'REMOVED' AND ad_group.status != 'REMOVED' AND ad_group_ad.status != 'REMOVED'");
   while (it.hasNext()) { var b = it.next(); var bid = b.adGroup.id + '_' + b.adGroupAd.ad.id; anuncios[bid] = linhaAnuncio(bid, b); }
 
   enviar({ kind: 'entities', account: conta.getCustomerId(), campaigns: valores(campanhas), adgroups: valores(grupos), ads: valores(anuncios) });
   for (var i = 0; i < rc.length; i += 4000) enviar({ kind: 'stats', level: 'campaign', rows: rc.slice(i, i + 4000) });
   for (var j = 0; j < ra.length; j += 4000) enviar({ kind: 'stats', level: 'ad', rows: ra.slice(j, j + 4000) });
-  enviar({ kind: 'done' });
-  Logger.log('Central atualizada: ' + Object.keys(campanhas).length + ' campanhas, ' + Object.keys(anuncios).length + ' anúncios, ' + DIAS + ' dias.');
-}
 
+  var semana = " segments.week >= '" + de + "' AND segments.week <= '" + ate + "'";
+  var dims = [];
+  var coleta = function (nome, consulta, linha) {
+    try { var q = AdsApp.search(consulta); while (q.hasNext()) { var x = linha(q.next()); if (x) dims.push(x); } }
+    catch (e) { enviar({ kind: 'erro', msg: nome + ': ' + e }); }
+  };
+  coleta('palavras', "SELECT campaign.id, ad_group.id, ad_group.name, ad_group_criterion.criterion_id, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group_criterion.status, ad_group_criterion.quality_info.quality_score, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM keyword_view WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { var k = r.adGroupCriterion; return ['keyword', r.adGroup.id + '~' + k.criterionId, k.keyword.text, { m: k.keyword.matchType, s: k.status, q: k.qualityInfo ? k.qualityInfo.qualityScore : null, g: r.adGroup.name, c: String(r.campaign.id) }, r.segments.week].concat(met(r.metrics)); });
+  coleta('termos', "SELECT campaign.id, ad_group.name, search_term_view.search_term, search_term_view.status, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM search_term_view WHERE" + semana + " AND metrics.clicks > 0",
+    function (r) { return ['search_term', r.searchTermView.searchTerm + '|' + r.campaign.id, r.searchTermView.searchTerm, { s: r.searchTermView.status, g: r.adGroup.name, c: String(r.campaign.id) }, r.segments.week].concat(met(r.metrics)); });
+  coleta('titulos', "SELECT asset.id, asset.text_asset.text, ad_group_ad_asset_view.field_type, ad_group_ad_asset_view.performance_label, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM ad_group_ad_asset_view WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { if (!r.asset.textAsset) return null; return ['asset', String(r.asset.id) + '|' + r.adGroupAdAssetView.fieldType, r.asset.textAsset.text, { t: r.adGroupAdAssetView.fieldType, p: r.adGroupAdAssetView.performanceLabel }, r.segments.week].concat(met(r.metrics)); });
+  coleta('idade', "SELECT ad_group_criterion.age_range.type, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM age_range_view WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { var t = r.adGroupCriterion.ageRange.type; return ['age', t, t].concat([null, r.segments.week]).concat(met(r.metrics)); });
+  coleta('genero', "SELECT ad_group_criterion.gender.type, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM gender_view WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { var t = r.adGroupCriterion.gender.type; return ['gender', t, t, null, r.segments.week].concat(met(r.metrics)); });
+  coleta('dispositivo', "SELECT segments.device, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM campaign WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { return ['device', r.segments.device, r.segments.device, null, r.segments.week].concat(met(r.metrics)); });
+  coleta('horario', "SELECT segments.hour, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM campaign WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { return ['hour', String(r.segments.hour), String(r.segments.hour), null, r.segments.week].concat(met(r.metrics)); });
+  var cidades = {};
+  coleta('regiao', "SELECT segments.geo_target_city, segments.week, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions FROM geographic_view WHERE" + semana + " AND metrics.impressions > 0",
+    function (r) { var g = r.segments.geoTargetCity; if (!g) return null; var gid = g.split('/').pop(); cidades[gid] = 1; return ['region', gid, gid, null, r.segments.week].concat(met(r.metrics)); });
+  try {
+    var ids = Object.keys(cidades);
+    for (var p = 0; p < ids.length; p += 200) {
+      var q = AdsApp.search("SELECT geo_target_constant.id, geo_target_constant.canonical_name FROM geo_target_constant WHERE geo_target_constant.id IN (" + ids.slice(p, p + 200).join(',') + ")");
+      while (q.hasNext()) { var gt = q.next().geoTargetConstant; cidades[String(gt.id)] = gt.canonicalName; }
+    }
+    dims.forEach(function (d) { if (d[0] === 'region' && cidades[d[1]] && cidades[d[1]] !== 1) d[2] = cidades[d[1]]; });
+  } catch (e) { enviar({ kind: 'erro', msg: 'nomes de regiao: ' + e }); }
+  for (var k = 0; k < dims.length; k += 3000) enviar({ kind: 'dims', rows: dims.slice(k, k + 3000) });
+  enviar({ kind: 'done' });
+  Logger.log('Central atualizada: ' + Object.keys(campanhas).length + ' campanhas, ' + Object.keys(anuncios).length + ' anúncios, ' + dims.length + ' linhas de análise.');
+}
 function linhaAnuncio(id, a) {
   var ad = a.adGroupAd.ad, nome = ad.name;
   if (!nome && ad.responsiveSearchAd && ad.responsiveSearchAd.headlines) nome = ad.responsiveSearchAd.headlines.slice(0, 3).map(function (h) { return h.text; }).join(' | ');
   if (!nome) nome = (ad.type || 'Anúncio') + ' ' + ad.id;
-  var url = ad.finalUrls && ad.finalUrls.length ? ad.finalUrls[0] : null;
-  return [id, String(a.adGroup.id), nome, a.adGroupAd.status, ad.type, url];
+  return [id, String(a.adGroup.id), nome, a.adGroupAd.status, ad.type, ad.finalUrls && ad.finalUrls.length ? ad.finalUrls[0] : null];
 }
-
 function valores(o) { var v = []; for (var k in o) v.push(o[k]); return v; }
-
 function enviar(dados) {
   var corpo = JSON.stringify(dados);
   var ts = String(Math.floor(Date.now() / 1000));
-  var bytes = Utilities.computeHmacSha256Signature(ts + '.' + corpo, CHAVE, Utilities.Charset.UTF_8);
-  var assinatura = bytes.map(function (b) { var h = (b & 255).toString(16); return h.length === 1 ? '0' + h : h; }).join('');
-  var r = UrlFetchApp.fetch(CENTRAL, { method: 'post', contentType: 'application/json; charset=utf-8', payload: corpo, headers: { 'X-SI-Ts': ts, 'X-SI-Sig': assinatura }, muteHttpExceptions: true });
+  var r = UrlFetchApp.fetch(CENTRAL, { method: 'post', contentType: 'application/json; charset=utf-8', payload: corpo, headers: { 'X-SI-Ts': ts, 'X-SI-Sig': assinar(ts + '.' + corpo) }, muteHttpExceptions: true });
   if (r.getResponseCode() !== 200) throw new Error('A central recusou o envio (' + r.getResponseCode() + '): ' + r.getContentText());
 }
 `;
-}
 
 // Miniatura do criativo: guardada no R2 na primeira vez que é vista, porque o link do Meta expira
 async function serveThumb(env: Env, u: User, clientId: string, platform: string, key: string): Promise<Response> {
@@ -684,9 +790,9 @@ export default {
   async scheduled(_ev: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(dailyMeta(env)); },
   async fetch(req: Request, env: Env): Promise<Response> {
     try {
-      const hook = new URL(req.url).pathname.match(/^\/hook\/google\/([0-9a-f-]{36})$/);
+      const hook = new URL(req.url).pathname.match(/^\/hook\/google\/([0-9a-f-]{36})(\/code)?$/);
       if (hook) {
-        try { return withHeaders(await hookGoogle(req, env, hook[1])); }
+        try { return withHeaders(await hookGoogle(req, env, hook[1], hook[2])); }
         catch (e) { if (e instanceof SyntaxError) return withHeaders(new Response("json inválido", { status: 400 })); throw e; }
       }
       const email = await verifyAccess(req, env);
