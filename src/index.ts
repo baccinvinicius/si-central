@@ -495,7 +495,8 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
         env.DB.prepare("SELECT id, name, google_ads_id, meta_ad_account, status FROM clients WHERE agency_id = ? ORDER BY name COLLATE NOCASE").bind(u.agency_id).all(),
         env.DB.prepare("SELECT client_id, platform, MAX(at) at FROM sync_log s JOIN clients c ON c.id = s.client_id WHERE c.agency_id = ? GROUP BY client_id, platform").bind(u.agency_id).all(),
       ]);
-      return json({ google_mcc: g, meta_token: !!env.META_TOKEN, clientes: cl.results, sincronizado: sync.results });
+      const errs = await env.DB.prepare("SELECT e.client_id, e.msg, e.at FROM hook_errors e JOIN clients c ON c.id = e.client_id WHERE c.agency_id = ? AND e.at > datetime('now','-2 days') ORDER BY e.id DESC LIMIT 50").bind(u.agency_id).all();
+      return json({ google_mcc: g, meta_token: !!env.META_TOKEN, clientes: cl.results, sincronizado: sync.results, erros: errs.results });
     }
     if (m === "POST") {
       const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -808,6 +809,7 @@ async function googleIngest(env: Env, clientId: string, ag: string, data: any): 
     stmts.push(...dimStatements(env, clientId, ag, "google", list));
   } else if (data.kind === "erro") {
     console.error("script google", clientId, String(data.msg || "").slice(0, 500));
+    stmts.push(env.DB.prepare("INSERT INTO hook_errors (client_id, platform, msg) VALUES (?, 'google', ?)").bind(clientId, String(data.msg || "").slice(0, 1000)));
   } else if (data.kind === "done") {
     // Série diária da conta e resumo por anúncio, usados pela visão atual
     stmts.push(env.DB.prepare(`INSERT INTO ad_daily (client_id, agency_id, platform, date, spend, impressions, clicks)
@@ -918,7 +920,8 @@ function executar() {
   for (var i = 0; i < rc.length; i += 4000) enviar({ kind: 'stats', level: 'campaign', rows: rc.slice(i, i + 4000) });
   for (var j = 0; j < ra.length; j += 4000) enviar({ kind: 'stats', level: 'ad', rows: ra.slice(j, j + 4000) });
 
-  var semana = " segments.week >= '" + de + "' AND segments.week <= '" + ate + "'";
+  var segunda = function (d) { var x = new Date(d.getTime()); var w = (x.getDay() + 6) % 7; x.setDate(x.getDate() - w); return Utilities.formatDate(x, tz, 'yyyy-MM-dd'); };
+  var semana = " segments.week >= '" + segunda(new Date(hoje.getTime() - DIAS * 86400000)) + "' AND segments.week <= '" + segunda(hoje) + "'";
   var dims = [];
   var coleta = function (nome, consulta, linha) {
     try { var q = AdsApp.search(consulta); while (q.hasNext()) { var x = linha(q.next()); if (x) dims.push(x); } }

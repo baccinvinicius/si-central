@@ -523,6 +523,7 @@ async function drawConnections(view) {
   view.append(el("section", { class: "integ" }, el("h2", {}, "Meta Ads"),
     el("p", { class: "integ-st" }, d.meta_token ? "Conectado. Atualiza 2 contas a cada 5 minutos e todas de madrugada." : "Sem token. Os números do Meta estão em carga manual e não atualizam sozinhos.")));
   const rows = d.clientes.filter((c) => c.status === "ativo").map((c) => ({ ...c, gl: last.get(`${c.id}|google`), ml: last.get(`${c.id}|meta`) }));
+  if (d.erros?.length) view.append(el("section", { class: "block" }, el("h2", {}, "Avisos dos scripts do Google (últimos 2 dias)"), el("ul", { class: "alerts" }, d.erros.map((e) => el("li", {}, el("span", {}, `${d.clientes.find((c) => c.id === e.client_id)?.name || "Cliente"}, ${quando(e.at)}`), el("span", {}, e.msg))))));
   view.append(el("section", { class: "block" }, el("h2", {}, "Situação por cliente"), dataTable([
     { k: "name", t: "Cliente", f: (c) => el("a", { class: "nm", href: `#/c/${c.id}/ficha` }, c.name) },
     { k: "meta_ad_account", t: "Conta Meta", f: (c) => c.meta_ad_account || el("span", { class: "over" }, "não preenchida") },
