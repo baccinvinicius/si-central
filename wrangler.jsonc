@@ -14,8 +14,8 @@
     { "binding": "DB", "database_name": "si-central", "database_id": "a9a10988-a8cc-4b6d-b4bf-1a5969250207", "migrations_dir": "migrations" }
   ],
   "vars": {
-    "ACCESS_TEAM_DOMAIN": "",
-    "ACCESS_AUD": "",
+    "ACCESS_TEAM_DOMAIN": "cold-sound-63ff.cloudflareaccess.com",
+    "ACCESS_AUD": "1c710055ab724cc3982fceb3ad609ebfd232e96f4c1035c5deb232f6042908f4",
     "BOOTSTRAP_ADMIN": "baccinvinicius@gmail.com"
   },
   "observability": { "enabled": true }
