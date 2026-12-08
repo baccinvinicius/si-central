@@ -129,7 +129,7 @@ const NAV_CLIENT = [
     ["concorrentes", "Concorrentes"], ["mercado", "Criativos do mercado"]]],
   ["ficha", "Ficha e integrações"],
 ];
-const NAV_AGENCY = [["resumo", "Resumo da agência"], ["clientes", "Clientes"], ["alertas", "Alertas"]];
+const NAV_AGENCY = [["resumo", "Resumo da agência"], ["clientes", "Clientes"], ["alertas", "Alertas"], ["conexoes", "Conexões"]];
 function go(id, tab) { location.hash = id ? `#/c/${id}/${tab === "criativos" ? "meta/criativos" : tab || "geral"}` : "#/"; }
 const navTo = (sec, params) => { location.hash = `#/c/${state.id}/${sec}${params ? "?" + new URLSearchParams(params) : ""}`; };
 
@@ -462,7 +462,8 @@ async function drawIntel(view, focus) {
 async function renderAgency() {
   stopLive();
   const stage = $("#stage"), view = el("div", { class: "view" });
-  const titles = { resumo: "Resumo da agência", clientes: "Clientes", alertas: "Alertas" };
+  const titles = { resumo: "Resumo da agência", clientes: "Clientes", alertas: "Alertas", conexoes: "Conexões" };
+  if (state.sec === "conexoes") { stage.replaceChildren(el("header", { class: "head" }, el("div", {}, el("div", { class: "crumbs" }, "SI Digital / Todas as contas"), el("h1", {}, "Conexões"))), view); return drawConnections(view); }
   stage.replaceChildren(el("header", { class: "head" }, el("div", {}, el("div", { class: "crumbs" }, "SI Digital / Todas as contas"), el("h1", {}, titles[state.sec] || "Resumo da agência")), periodBar(() => renderAgency())), view);
   let d;
   try { d = await api(`/api/overview?${qs()}`); } catch (e) { view.append(el("div", { class: "empty" }, e.message)); return; }
@@ -498,6 +499,37 @@ async function renderAgency() {
     el("div", { class: "fig" }, el("div", { class: "v big" }, nf.format(Math.round(tot.conversions))), el("div", { class: "k" }, "resultados ", delta(tot.conversions, ptot.conversions))),
     el("div", { class: "fig" }, el("div", { class: "v big" }, brl(fee, 0)), el("div", { class: "k" }, `fee mensal de ${ativos.length} clientes ativos`))),
     el("section", { class: "block" }, el("h2", {}, "Contas no período"), table));
+}
+
+// ---------- Conexões: de onde vêm os dados de cada conta ----------
+async function drawConnections(view) {
+  let d;
+  try { d = await api("/api/agency/connections"); } catch (e) { view.append(el("div", { class: "empty" }, e.message)); return; }
+  const last = new Map(d.sincronizado.map((r) => [`${r.client_id}|${r.platform}`, r.at]));
+  const box = el("textarea", { class: "integ-code", readonly: true, hidden: true, spellcheck: "false", "aria-label": "Script da MCC" });
+  const gen = el("button", { class: "btn", type: "button", onclick: async () => {
+    if (d.google_mcc && !gen.dataset.confirm) { gen.dataset.confirm = "1"; gen.textContent = "Gerar nova chave? A antiga para de funcionar"; return; }
+    try {
+      const r = await api("/api/agency/connections", { method: "POST", body: "{}" });
+      box.value = r.script; delete gen.dataset.confirm; gen.textContent = "Gerar nova chave";
+      try { await navigator.clipboard.writeText(r.script); toast("Script copiado. Cole na MCC do Google Ads."); } catch { box.hidden = false; box.select(); toast("Copie o script selecionado."); }
+    } catch (e) { toast(e.message); }
+  } }, d.google_mcc ? "Gerar nova chave" : "Gerar e copiar script da MCC");
+  const quando = (at) => (at ? `${dataBR(at)} às ${at.slice(11, 16)} (UTC)` : "nunca");
+  view.append(el("section", { class: "integ" }, el("h2", {}, "Google Ads: um script para todas as contas"),
+    el("p", { class: "integ-how" }, "Na conta de administrador (MCC): Ferramentas, Ações em massa, Scripts. Crie um script, cole, autorize e programe para rodar a cada hora. Ele lê todas as contas que têm o ID do Google Ads preenchido na Ficha."),
+    el("p", { class: "integ-st" }, d.google_mcc ? `Chave criada em ${dataBR(d.google_mcc.created_at)}. Última leitura da MCC: ${quando(d.google_mcc.last_used)}.` : "Ainda não conectado."),
+    el("div", { class: "integ-acts" }, gen), box));
+  view.append(el("section", { class: "integ" }, el("h2", {}, "Meta Ads"),
+    el("p", { class: "integ-st" }, d.meta_token ? "Conectado. Atualiza 2 contas a cada 5 minutos e todas de madrugada." : "Sem token. Os números do Meta estão em carga manual e não atualizam sozinhos.")));
+  const rows = d.clientes.filter((c) => c.status === "ativo").map((c) => ({ ...c, gl: last.get(`${c.id}|google`), ml: last.get(`${c.id}|meta`) }));
+  view.append(el("section", { class: "block" }, el("h2", {}, "Situação por cliente"), dataTable([
+    { k: "name", t: "Cliente", f: (c) => el("a", { class: "nm", href: `#/c/${c.id}/ficha` }, c.name) },
+    { k: "meta_ad_account", t: "Conta Meta", f: (c) => c.meta_ad_account || el("span", { class: "over" }, "não preenchida") },
+    { k: "ml", t: "Meta atualizado", f: (c) => (c.ml ? quando(c.ml) : "nunca") },
+    { k: "google_ads_id", t: "ID Google Ads", f: (c) => c.google_ads_id || "sem Google" },
+    { k: "gl", t: "Google atualizado", f: (c) => (c.google_ads_id ? (c.gl ? quando(c.gl) : el("span", { class: "over" }, "nunca")) : "") },
+  ], rows, { id: "conex", sortDefault: "name" })));
 }
 
 // ---------- Visão geral ----------

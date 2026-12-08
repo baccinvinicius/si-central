@@ -486,6 +486,27 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     return fail(405, "Método não permitido");
   }
 
+  // Conexões da agência: script único da MCC do Google e situação do Meta
+  if (p === "/api/agency/connections") {
+    if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
+    if (m === "GET") {
+      const [g, cl, sync] = await Promise.all([
+        env.DB.prepare("SELECT created_at, last_used FROM agency_integrations WHERE agency_id = ? AND platform = 'google_mcc'").bind(u.agency_id).first(),
+        env.DB.prepare("SELECT id, name, google_ads_id, meta_ad_account, status FROM clients WHERE agency_id = ? ORDER BY name COLLATE NOCASE").bind(u.agency_id).all(),
+        env.DB.prepare("SELECT client_id, platform, MAX(at) at FROM sync_log s JOIN clients c ON c.id = s.client_id WHERE c.agency_id = ? GROUP BY client_id, platform").bind(u.agency_id).all(),
+      ]);
+      return json({ google_mcc: g, meta_token: !!env.META_TOKEN, clientes: cl.results, sincronizado: sync.results });
+    }
+    if (m === "POST") {
+      const bytes = crypto.getRandomValues(new Uint8Array(32));
+      const secret = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+      await env.DB.prepare(`INSERT INTO agency_integrations (agency_id, platform, secret) VALUES (?, 'google_mcc', ?)
+        ON CONFLICT (agency_id, platform) DO UPDATE SET secret = excluded.secret, created_at = datetime('now'), last_used = NULL`).bind(u.agency_id, secret).run();
+      await audit(env, req, u, email, "gerar_chave", "integracao_google_mcc", u.agency_id);
+      return json({ script: googleMccScript(url.origin, u.agency_id, secret) });
+    }
+  }
+
   // Leitura dos números por IA: recebe o recorte que está na tela e devolve o diagnóstico
   if (p === "/api/insight" && m === "POST") {
     const raw = await req.text();
@@ -628,6 +649,9 @@ async function importBundle(env: Env, clientId: string, agencyId: string, platfo
     FROM json_each(?) WHERE json_extract(value,'$[0]') IS NOT NULL
     ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
   let ne = 0, ns = 0;
+  // replace: { since, until } apaga as métricas do período antes de gravar (troca carga semanal por dia a dia)
+  if (b.replace && DATE_RE.test(String(b.replace.since)) && DATE_RE.test(String(b.replace.until)))
+    stmts.push(env.DB.prepare("DELETE FROM stats_daily WHERE client_id = ? AND platform = ? AND level IN ('ad','campaign') AND date BETWEEN ? AND ?").bind(clientId, platform, b.replace.since, b.replace.until));
   for (const level of ["campaign", "adset", "ad"]) {
     const list = b.entities?.[level];
     if (!Array.isArray(list)) continue;
@@ -688,22 +712,60 @@ async function hookGoogle(req: Request, env: Env, clientId: string, sub?: string
     const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(integ.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     const expected = hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${ts}.code`)));
     if (!sameText(expected, (req.headers.get("X-SI-Sig") || "").toLowerCase())) return deny();
-    return new Response(GOOGLE_CODE, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    return new Response(`var DIAS = ${await diasGoogle(env, clientId)};\n${GOOGLE_CODE}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
   if (req.method !== "POST") return deny();
   const integ = await env.DB.prepare("SELECT i.secret, i.agency_id FROM integrations i WHERE i.client_id = ? AND i.platform = 'google'").bind(clientId).first<{ secret: string; agency_id: string }>();
   if (!integ) return deny();
-  const ts = req.headers.get("X-SI-Ts") || "";
-  const sig = (req.headers.get("X-SI-Sig") || "").toLowerCase();
-  if (!/^\d{10}$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 900) return deny();
   const body = await req.text();
   if (body.length > 1_500_000) return new Response("grande demais", { status: 413 });
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(integ.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const expected = hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${ts}.${body}`)));
-  if (!sameText(expected, sig)) return deny();
+  if (!(await signedOk(req, integ.secret, body))) return deny();
+  const r = await googleIngest(env, clientId, integ.agency_id, JSON.parse(body));
+  if (r) return r;
+  await env.DB.prepare("UPDATE integrations SET last_used = datetime('now') WHERE client_id = ? AND platform = 'google'").bind(clientId).run();
+  return new Response("ok");
+}
 
-  const data = JSON.parse(body) as any;
-  const ag = integ.agency_id;
+async function signedOk(req: Request, secret: string, body: string): Promise<boolean> {
+  const ts = req.headers.get("X-SI-Ts") || "";
+  const sig = (req.headers.get("X-SI-Sig") || "").toLowerCase();
+  if (!/^\d{10}$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 900) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const expected = hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${ts}.${body}`)));
+  return sameText(expected, sig);
+}
+
+// Quantos dias o script busca: 90 na primeira vez e uma vez por dia; 14 nas execuções de hora em hora
+async function diasGoogle(env: Env, clientId: string): Promise<number> {
+  const r = await env.DB.prepare("SELECT MAX(at) at, MIN(at) first FROM sync_log WHERE client_id = ? AND platform = 'google'").bind(clientId).first<{ at: string | null }>();
+  if (!r?.at) return 90;
+  return new Date().getUTCHours() === 6 ? 90 : 14;
+}
+
+// Recebimento pela conta de administrador (MCC): uma chave da agência para todas as contas
+async function hookGoogleMcc(req: Request, env: Env, agencyId: string, clientId?: string, sub?: string): Promise<Response> {
+  const deny = () => new Response("negado", { status: 401 });
+  const integ = await env.DB.prepare("SELECT secret FROM agency_integrations WHERE agency_id = ? AND platform = 'google_mcc'").bind(agencyId).first<{ secret: string }>();
+  if (!integ) return deny();
+  if (sub === "/code" && !clientId) {
+    if (req.method !== "GET" || !(await signedOk(req, integ.secret, "code"))) return deny();
+    const list = await env.DB.prepare("SELECT id, google_ads_id FROM clients WHERE agency_id = ? AND status = 'ativo' AND google_ads_id IS NOT NULL AND google_ads_id != ''").bind(agencyId).all<{ id: string; google_ads_id: string }>();
+    const contas: { id: string; cid: string; dias: number }[] = [];
+    for (const c of list.results) contas.push({ id: c.id, cid: c.google_ads_id.replace(/\D/g, "").replace(/^(\d{3})(\d{3})(\d{4})$/, "$1-$2-$3"), dias: await diasGoogle(env, c.id) });
+    await env.DB.prepare("UPDATE agency_integrations SET last_used = datetime('now') WHERE agency_id = ? AND platform = 'google_mcc'").bind(agencyId).run();
+    return new Response(`var CONTAS = ${JSON.stringify(contas)};\nvar DIAS = 90;\n${GOOGLE_CODE}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
+  if (req.method !== "POST" || !clientId) return deny();
+  const owner = await env.DB.prepare("SELECT id FROM clients WHERE id = ? AND agency_id = ?").bind(clientId, agencyId).first();
+  if (!owner) return deny();
+  const body = await req.text();
+  if (body.length > 1_500_000) return new Response("grande demais", { status: 413 });
+  if (!(await signedOk(req, integ.secret, body))) return deny();
+  const r = await googleIngest(env, clientId, agencyId, JSON.parse(body));
+  return r || new Response("ok");
+}
+
+async function googleIngest(env: Env, clientId: string, ag: string, data: any): Promise<Response | null> {
   const s = (v: unknown, max: number) => (v === null || v === undefined ? null : String(v).trim().slice(0, max) || null);
   const n = (v: unknown) => { const x = Number(v); return Number.isFinite(x) && x >= 0 ? x : 0; };
   const stmts: D1PreparedStatement[] = [];
@@ -764,10 +826,8 @@ async function hookGoogle(req: Request, env: Env, clientId: string, sub?: string
         impressions=excluded.impressions, clicks=excluded.clicks, results=excluded.results, result_type=excluded.result_type, cost_per_result=excluded.cost_per_result, updated_at=datetime('now')`).bind(clientId, clientId));
     stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) SELECT ?, ?, 'google', COUNT(*) FROM entities WHERE client_id = ? AND platform = 'google' AND level = 'ad'").bind(clientId, ag, clientId));
   } else return new Response("tipo inválido", { status: 400 });
-
-  stmts.push(env.DB.prepare("UPDATE integrations SET last_used = datetime('now') WHERE client_id = ? AND platform = 'google'").bind(clientId));
-  await env.DB.batch(stmts);
-  return new Response("ok");
+  if (stmts.length) await env.DB.batch(stmts);
+  return null;
 }
 
 function googleScript(origin: string, clientId: string, secret: string): string {
@@ -792,9 +852,43 @@ function assinar(texto) {
 `;
 }
 
+function googleMccScript(origin: string, agencyId: string, secret: string): string {
+  return `// Central SI Digital: envia TODAS as contas de clientes desta MCC para a central.
+// Cole na conta de administrador (MCC), em Ferramentas, Ações em massa, Scripts. Programe para rodar a cada hora.
+// Não compartilhe este script: ele contém a chave da agência. As contas vêm da Ficha de cada cliente (ID do Google Ads).
+var BASE = '${origin}/hook/gmcc/${agencyId}';
+var CENTRAL = BASE;
+var CHAVE = '${secret}';
+
+function main() {
+  var ts = String(Math.floor(Date.now() / 1000));
+  var r = UrlFetchApp.fetch(BASE + '/code', { method: 'get', headers: { 'X-SI-Ts': ts, 'X-SI-Sig': assinar(ts + '.code') }, muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) throw new Error('A central recusou o acesso (' + r.getResponseCode() + ')');
+  (0, eval)(r.getContentText());
+  executarTodas();
+}
+
+function assinar(texto) {
+  var bytes = Utilities.computeHmacSha256Signature(texto, CHAVE, Utilities.Charset.UTF_8);
+  return bytes.map(function (b) { var h = (b & 255).toString(16); return h.length === 1 ? '0' + h : h; }).join('');
+}
+`;
+}
+
 // Código de coleta servido ao script do Google Ads (roda dentro do Google Ads, só leitura)
 const GOOGLE_CODE = String.raw`
-var DIAS = 90;
+function executarTodas() {
+  var falhas = [];
+  for (var i = 0; i < CONTAS.length; i++) {
+    var c = CONTAS[i];
+    var it = AdsManagerApp.accounts().withIds([c.cid]).get();
+    if (!it.hasNext()) { falhas.push(c.cid + ' (não está nesta MCC)'); continue; }
+    AdsManagerApp.select(it.next());
+    CENTRAL = BASE + '/' + c.id; DIAS = c.dias;
+    try { executar(); } catch (e) { falhas.push(c.cid + ': ' + e); }
+  }
+  if (falhas.length) Logger.log('Contas com problema: ' + falhas.join('; '));
+}
 function executar() {
   var conta = AdsApp.currentAccount();
   var tz = conta.getTimeZone();
@@ -949,6 +1043,11 @@ export default {
   async scheduled(ev: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(ev.cron === "0 7 * * *" ? dailyMeta(env) : quickMeta(env, ev)); },
   async fetch(req: Request, env: Env): Promise<Response> {
     try {
+      const mcc = new URL(req.url).pathname.match(/^\/hook\/gmcc\/([0-9a-f-]{36})(?:\/([0-9a-f-]{36}))?(\/code)?$/);
+      if (mcc) {
+        try { return withHeaders(await hookGoogleMcc(req, env, mcc[1], mcc[2], mcc[3])); }
+        catch (e) { if (e instanceof SyntaxError) return withHeaders(new Response("json inválido", { status: 400 })); throw e; }
+      }
       const hook = new URL(req.url).pathname.match(/^\/hook\/google\/([0-9a-f-]{36})(\/code)?$/);
       if (hook) {
         try { return withHeaders(await hookGoogle(req, env, hook[1], hook[2])); }
