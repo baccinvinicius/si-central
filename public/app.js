@@ -129,7 +129,7 @@ const NAV_CLIENT = [
     ["concorrentes", "Concorrentes"], ["mercado", "Criativos do mercado"]]],
   ["ficha", "Ficha e integrações"],
 ];
-const NAV_AGENCY = [["resumo", "Resumo da agência"], ["clientes", "Clientes"], ["alertas", "Alertas"], ["conexoes", "Conexões"]];
+const NAV_AGENCY = [["comando", "Comando"], ["resumo", "Resumo da agência"], ["clientes", "Clientes"], ["alertas", "Alertas"], ["conexoes", "Conexões"]];
 function go(id, tab) { location.hash = id ? `#/c/${id}/${tab === "criativos" ? "meta/criativos" : tab || "geral"}` : "#/"; }
 const navTo = (sec, params) => { location.hash = `#/c/${state.id}/${sec}${params ? "?" + new URLSearchParams(params) : ""}`; };
 
@@ -172,7 +172,7 @@ async function route() {
   if (!m) {
     state.id = null; state.client = null;
     const a = path.match(/^#\/a\/(\w+)/);
-    state.sec = a ? a[1] : "resumo";
+    state.sec = a ? a[1] : "comando";
     drawPicker(); drawNav();
     return renderAgency();
   }
@@ -463,6 +463,7 @@ async function renderAgency() {
   stopLive();
   const stage = $("#stage"), view = el("div", { class: "view" });
   const titles = { resumo: "Resumo da agência", clientes: "Clientes", alertas: "Alertas", conexoes: "Conexões" };
+  if (state.sec === "comando") return drawCommand(stage);
   if (state.sec === "conexoes") { stage.replaceChildren(el("header", { class: "head" }, el("div", {}, el("div", { class: "crumbs" }, "SI Digital / Todas as contas"), el("h1", {}, "Conexões"))), view); return drawConnections(view); }
   stage.replaceChildren(el("header", { class: "head" }, el("div", {}, el("div", { class: "crumbs" }, "SI Digital / Todas as contas"), el("h1", {}, titles[state.sec] || "Resumo da agência")), periodBar(() => renderAgency())), view);
   let d;
@@ -921,3 +922,173 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadClients();
   route();
 });
+
+
+// ---------- Comando: esfera de voz, números do dia e clientes ----------
+const COMANDO = { hist: [], mudo: (() => { try { return localStorage.getItem("si-mudo") === "1"; } catch { return false; } })() };
+function drawCommand(stage) {
+  stopLive();
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const hoje = iso(new Date(Date.now() - 3 * 3600000));
+  const d7 = iso(new Date(Date.parse(hoje) - 6 * 86400000));
+  const left = el("aside", { class: "cmd-side cmd-left" }, el("p", { class: "cmd-load" }, "Carregando números"));
+  const right = el("aside", { class: "cmd-side cmd-right" }, el("p", { class: "cmd-load" }, "Carregando clientes"));
+  const cv = el("canvas", { class: "cmd-orb", "aria-hidden": "true" });
+  const estado = el("div", { class: "cmd-state", role: "status" }, "Toque na esfera ou no microfone e fale");
+  const resposta = el("div", { class: "cmd-answer", "aria-live": "polite" });
+  const input = el("textarea", { rows: "1", placeholder: "Pergunte sobre qualquer conta", "aria-label": "Mensagem para o assistente" });
+  const mic = el("button", { type: "button", class: "cmd-mic", "aria-label": "Gravar áudio", title: "Gravar áudio" }, el("span", {}));
+  const enviar = el("button", { type: "button", class: "cmd-send" }, "Enviar");
+  const som = el("button", { type: "button", class: "cmd-sound", "aria-pressed": String(!COMANDO.mudo) }, COMANDO.mudo ? "Voz desligada" : "Voz ligada");
+  const center = el("section", { class: "cmd-center" },
+    el("button", { type: "button", class: "cmd-orbwrap", "aria-label": "Falar com o assistente", onclick: () => toggleRec() }, cv),
+    estado, resposta);
+  const bar = el("div", { class: "cmd-bar" }, mic, input, enviar, som);
+  stage.replaceChildren(el("div", { class: "cmd" }, left, center, right, bar));
+
+  // Esfera: pontos numa casca que gira e pulsa com a voz
+  const ctx = cv.getContext("2d");
+  const N = 1100, pts = [];
+  for (let i = 0; i < N; i++) { const y = 1 - (i / (N - 1)) * 2, r = Math.sqrt(1 - y * y), t = i * 2.39996; pts.push([Math.cos(t) * r, y, Math.sin(t) * r, Math.random() * 6.28]); }
+  let level = 0, target = 0, mode = "idle", raf = 0, an = null, buf = null, t0 = performance.now();
+  function frame(now) {
+    const W = cv.clientWidth, H = cv.clientHeight, dpr = Math.min(devicePixelRatio || 1, 2);
+    if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    const t = (now - t0) / 1000;
+    if (an) { an.getByteTimeDomainData(buf); let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v - 128)); target = Math.min(1, m / 60); }
+    else if (mode === "falando") target = 0.35 + 0.3 * Math.abs(Math.sin(t * 7)) * Math.abs(Math.sin(t * 2.3));
+    else if (mode === "pensando") target = 0.2 + 0.15 * Math.sin(t * 4);
+    else target = 0.06 + 0.04 * Math.sin(t * 1.2);
+    level += (target - level) * 0.18;
+    const R = Math.min(W, H) * 0.34, cx = W / 2, cy = H / 2, ry = t * (calm ? 0.05 : 0.25), cs = Math.cos(ry), sn = Math.sin(ry);
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * (1.1 + level));
+    g.addColorStop(0, `rgba(254,57,4,${0.18 + level * 0.35})`); g.addColorStop(0.45, "rgba(0,22,57,.35)"); g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R * 1.6, 0, 6.29); ctx.fill();
+    for (const [x, y, z, ph] of pts) {
+      const wob = 1 + level * 0.35 * Math.sin(ph + t * 5 + y * 3);
+      const X = (x * cs - z * sn) * wob, Z = (x * sn + z * cs) * wob, Y = y * wob;
+      const d = (Z + 1.4) / 2.4;
+      const hot = Math.max(0, 1 - Math.hypot(X, Y) * 1.2) * level;
+      ctx.fillStyle = `rgba(${240 + 14 * hot | 0},${235 - 170 * hot | 0},${232 - 220 * hot | 0},${0.12 + d * 0.75})`;
+      ctx.fillRect(cx + X * R, cy + Y * R, 0.6 + d * 1.6, 0.6 + d * 1.6);
+    }
+    raf = requestAnimationFrame(frame);
+  }
+  raf = requestAnimationFrame(frame);
+  const setMode = (m, txt) => { mode = m; estado.textContent = txt; center.dataset.mode = m; };
+
+  // Voz de saída
+  const falar = (texto) => {
+    if (COMANDO.mudo || !("speechSynthesis" in window)) return setMode("idle", "Pronto");
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(texto.replace(/[#*_`>]/g, "").replace(/R\$\s?/g, "reais ").slice(0, 1800));
+    u.lang = "pt-BR"; const v = speechSynthesis.getVoices().find((x) => x.lang === "pt-BR"); if (v) u.voice = v;
+    u.onend = u.onerror = () => setMode("idle", "Pronto");
+    setMode("falando", "Respondendo"); speechSynthesis.speak(u);
+  };
+  som.addEventListener("click", () => {
+    COMANDO.mudo = !COMANDO.mudo; try { localStorage.setItem("si-mudo", COMANDO.mudo ? "1" : "0"); } catch {}
+    som.textContent = COMANDO.mudo ? "Voz desligada" : "Voz ligada"; som.setAttribute("aria-pressed", String(!COMANDO.mudo));
+    if (COMANDO.mudo && "speechSynthesis" in window) { speechSynthesis.cancel(); setMode("idle", "Pronto"); }
+  });
+
+  // Pergunta ao assistente
+  async function perguntar(texto) {
+    texto = texto.trim(); if (!texto) return;
+    resposta.replaceChildren(el("p", { class: "cmd-q" }, texto));
+    setMode("pensando", "Analisando as contas");
+    try {
+      const r = await api("/api/assistente", { method: "POST", body: JSON.stringify({ texto, historico: COMANDO.hist }) });
+      COMANDO.hist.push({ q: texto, a: r.texto }); COMANDO.hist = COMANDO.hist.slice(-6);
+      resposta.replaceChildren(el("p", { class: "cmd-q" }, texto), mdBlock(r.texto));
+      falar(r.texto);
+    } catch (e) { setMode("idle", e.message); }
+  }
+  const sendText = () => { const t = input.value; input.value = ""; perguntar(t); };
+  enviar.addEventListener("click", sendText);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendText(); } });
+
+  // Gravação: até 60 segundos, convertida em WAV 16 kHz para a transcrição
+  let rec = null, stream = null, chunks = [], timer = 0, actx = null;
+  async function toggleRec() {
+    if (rec) { rec.stop(); return; }
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch { return setMode("idle", "Libere o microfone no navegador para falar"); }
+    actx = new AudioContext(); an = actx.createAnalyser(); an.fftSize = 512; buf = new Uint8Array(an.fftSize);
+    actx.createMediaStreamSource(stream).connect(an);
+    chunks = []; rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    rec.onstop = async () => {
+      clearTimeout(timer); stream.getTracks().forEach((t) => t.stop()); an = null; rec = null; mic.classList.remove("on");
+      setMode("pensando", "Transcrevendo");
+      try {
+        const audio = await wav16k(new Blob(chunks), actx); actx.close();
+        const r = await api("/api/voz", { method: "POST", body: JSON.stringify({ audio }) });
+        if (!r.texto) return setMode("idle", "Não ouvi nada. Tente de novo.");
+        perguntar(r.texto);
+      } catch (e) { setMode("idle", e.message || "Falha ao transcrever"); }
+    };
+    rec.start(); mic.classList.add("on"); setMode("ouvindo", "Ouvindo. Toque de novo para enviar");
+    timer = setTimeout(() => rec && rec.stop(), 60000);
+  }
+  mic.addEventListener("click", toggleRec);
+  state.live.push(() => { cancelAnimationFrame(raf); if (rec) { rec.onstop = null; rec.stop(); } if (stream) stream.getTracks().forEach((t) => t.stop()); if ("speechSynthesis" in window) speechSynthesis.cancel(); });
+
+  // Painéis: números de hoje e dos últimos 7 dias, e clientes ordenados por investimento
+  (async () => {
+    let dh, d7r;
+    try { [dh, d7r] = await Promise.all([api(`/api/overview?since=${hoje}&until=${hoje}`), api(`/api/overview?since=${d7}&until=${hoje}`)]); }
+    catch (e) { left.replaceChildren(el("p", { class: "cmd-load" }, e.message)); right.replaceChildren(); return; }
+    const soma = (list) => list.reduce((t, r) => ({ spend: t.spend + (r.spend || 0), conv: t.conv + (r.conversions || 0) }), { spend: 0, conv: 0 });
+    const H = soma(dh.atual), S = soma(d7r.atual), A = soma(d7r.anterior);
+    const cpl = (x) => (x.conv ? x.spend / x.conv : null);
+    const stat = (label, value, sub, bad) => el("div", { class: "cmd-stat" }, el("small", {}, label), el("b", { class: bad ? "over" : "" }, value), sub ? el("span", {}, sub) : null);
+    const varTxt = (a, b) => (b ? `${a >= b ? "+" : ""}${Math.round(((a - b) / b) * 100)}% x semana anterior` : "");
+    const por = new Map();
+    for (const c of d7r.clientes) por.set(c.id, { ...c, s: 0, v: 0, ps: 0, pv: 0, hs: 0 });
+    for (const r of d7r.atual) { const c = por.get(r.client_id); if (c) { c.s += r.spend || 0; c.v += r.conversions || 0; } }
+    for (const r of d7r.anterior) { const c = por.get(r.client_id); if (c) { c.ps += r.spend || 0; c.pv += r.conversions || 0; } }
+    for (const r of dh.atual) { const c = por.get(r.client_id); if (c) c.hs += r.spend || 0; }
+    const lista = [...por.values()].filter((c) => c.status === "ativo").sort((a, b) => b.s - a.s);
+    const alertas = [];
+    for (const c of lista) {
+      if (c.s > 0 && !c.v) alertas.push(`${c.name}: ${brl(c.s, 0)} em 7 dias sem resultado`);
+      const a = c.v ? c.s / c.v : null, b = c.pv ? c.ps / c.pv : null;
+      if (a && b && a > b * 1.3) alertas.push(`${c.name}: custo por resultado subiu de ${brl(b)} para ${brl(a)}`);
+    }
+    left.replaceChildren(
+      el("h3", {}, "Hoje"),
+      stat("Investido", brl(H.spend, 0)), stat("Resultados", nf.format(Math.round(H.conv))), stat("Custo por resultado", cpl(H) ? brl(cpl(H)) : "sem resultado"),
+      el("h3", {}, "Últimos 7 dias"),
+      stat("Investido", brl(S.spend, 0), varTxt(S.spend, A.spend)), stat("Resultados", nf.format(Math.round(S.conv)), varTxt(S.conv, A.conv)),
+      stat("Custo por resultado", cpl(S) ? brl(cpl(S)) : "sem resultado", cpl(A) && cpl(S) ? `antes ${brl(cpl(A))}` : "", cpl(A) && cpl(S) > cpl(A) * 1.3),
+      el("h3", {}, "Alertas"),
+      alertas.length ? el("ul", { class: "cmd-alerts" }, alertas.slice(0, 6).map((t) => el("li", {}, t))) : el("p", { class: "cmd-load" }, "Nenhum alerta agora"));
+    right.replaceChildren(el("h3", {}, "Clientes ativos"), el("ul", { class: "cmd-clients" }, lista.map((c) => {
+      const a = c.v ? c.s / c.v : null, b = c.pv ? c.ps / c.pv : null, pior = a && b && a > b * 1.3, semres = c.s > 0 && !c.v;
+      return el("li", {}, el("a", { href: `#/c/${c.id}/inteligencia` },
+        el("span", { class: `dot ${pior || semres ? "warn" : c.s ? "on" : ""}` }),
+        el("span", { class: "nm" }, c.name),
+        el("span", { class: "cpl" }, c.s ? (a ? brl(a) : "sem resultado") : "sem gasto"),
+        el("small", {}, c.s ? `${brl(c.s, 0)} em 7 dias${c.hs ? `, ${brl(c.hs, 0)} hoje` : ""}` : "sem investimento em 7 dias")));
+    })));
+  })();
+}
+
+// Converte a gravação em WAV mono 16 kHz, em base64
+async function wav16k(blob, actx) {
+  const dec = await actx.decodeAudioData(await blob.arrayBuffer());
+  const off = new OfflineAudioContext(1, Math.ceil(dec.duration * 16000), 16000);
+  const src = off.createBufferSource(); src.buffer = dec; src.connect(off.destination); src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const out = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); out.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVE"); w(12, "fmt "); out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true);
+  out.setUint32(24, 16000, true); out.setUint32(28, 32000, true); out.setUint16(32, 2, true); out.setUint16(34, 16, true); w(36, "data"); out.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) out.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 32767, true);
+  const bytes = new Uint8Array(out.buffer); let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+  return btoa(bin);
+}

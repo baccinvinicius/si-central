@@ -518,6 +518,45 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     }
   }
 
+  // Comando por voz: transcreve o áudio gravado na central
+  if (p === "/api/voz" && m === "POST") {
+    const raw = await req.text();
+    if (raw.length > 6_000_000) return fail(413, "Áudio longo demais. Grave até 1 minuto.");
+    const b = JSON.parse(raw) as any;
+    if (typeof b?.audio !== "string" || !b.audio) return fail(400, "Áudio vazio");
+    if (!env.AI) return fail(503, "Transcrição indisponível nesta central");
+    try {
+      const r: any = await env.AI.run("@cf/openai/whisper-large-v3-turbo" as any, { audio: b.audio, language: "pt" } as any);
+      return json({ texto: String(r?.text || "").trim() });
+    } catch (e: any) { return fail(502, "Não consegui entender o áudio. Tente de novo."); }
+  }
+
+  // Assistente do comando: responde perguntas sobre todas as contas com os números reais
+  if (p === "/api/assistente" && m === "POST") {
+    const raw = await req.text();
+    if (raw.length > 40000) return fail(400, "Conversa longa demais");
+    const b = JSON.parse(raw) as any;
+    const pergunta = String(b?.texto || "").trim().slice(0, 2000);
+    if (!pergunta) return fail(400, "Pergunta vazia");
+    const hoje = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+    const d7 = dayAdd(hoje, -6), p7a = dayAdd(hoje, -13), p7b = dayAdd(hoje, -7), d30 = dayAdd(hoje, -29);
+    const rows = await env.DB.prepare(`SELECT c.name, c.status, c.segment, c.cost_ceiling, d.platform,
+        SUM(CASE WHEN d.date = ?1 THEN d.spend END) h_sp, SUM(CASE WHEN d.date = ?1 THEN d.conversions END) h_cv,
+        SUM(CASE WHEN d.date >= ?2 THEN d.spend END) s_sp, SUM(CASE WHEN d.date >= ?2 THEN d.conversions END) s_cv,
+        SUM(CASE WHEN d.date BETWEEN ?3 AND ?4 THEN d.spend END) a_sp, SUM(CASE WHEN d.date BETWEEN ?3 AND ?4 THEN d.conversions END) a_cv,
+        SUM(d.spend) t_sp, SUM(d.conversions) t_cv
+      FROM clients c LEFT JOIN stats_daily d ON d.client_id = c.id AND d.level = 'campaign' AND d.date >= ?5
+      WHERE c.agency_id = ?6${scope.replace("id", "c.id").replace("?", "?7")} GROUP BY c.id, d.platform ORDER BY c.name`)
+      .bind(hoje, d7, p7a, p7b, d30, u.agency_id, ...scopeArgs).all<any>();
+    const f = (v: any) => (v ? Math.round(v * 100) / 100 : 0);
+    const linhas = rows.results.map((r) => `${r.name} (${r.status}${r.segment ? ", " + r.segment : ""}${r.cost_ceiling ? ", teto " + r.cost_ceiling : ""}) ${r.platform || "sem dados"}: hoje R$${f(r.h_sp)} e ${f(r.h_cv)} result.; 7 dias R$${f(r.s_sp)} e ${f(r.s_cv)} result.; 7 dias anteriores R$${f(r.a_sp)} e ${f(r.a_cv)} result.; 30 dias R$${f(r.t_sp)} e ${f(r.t_cv)} result.`);
+    const hist = (Array.isArray(b?.historico) ? b.historico : []).slice(-6).map((h: any) => `Vinicius: ${String(h?.q || "").slice(0, 600)}\nAssistente: ${String(h?.a || "").slice(0, 900)}`).join("\n");
+    try {
+      const texto = await pensar(env, ASSIST_SYS, `Hoje é ${hoje}. Números por cliente e plataforma (resultado = lead ou conversão registrada):\n${linhas.join("\n")}\n\n${hist ? "Conversa até agora:\n" + hist + "\n\n" : ""}Pergunta do Vinicius: ${pergunta}`, 700);
+      return json({ texto });
+    } catch (e: any) { return fail(502, String(e?.message || "O assistente não respondeu").slice(0, 200)); }
+  }
+
   // Leitura dos números por IA: recebe o recorte que está na tela e devolve o diagnóstico
   if (p === "/api/insight" && m === "POST") {
     const raw = await req.text();
@@ -606,6 +645,16 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
 
 // ---------- IA (Workers AI) ----------
 const MODELO = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const ASSIST_SYS = `Você é o assistente de comando da SI Digital, agência de tráfego pago do Vinicius. Ele fala com você por voz ou texto.
+Regras:
+- Responda em português do Brasil, curto e direto: no máximo 6 frases ou 6 tópicos. A resposta pode ser lida em voz alta.
+- Use só os números fornecidos. Nunca invente número, cliente ou campanha. Se o dado não estiver ali, diga que não tem.
+- Na maioria das contas a métrica principal é custo por resultado (lead). Quando houver dado de fechamento, ele vem primeiro.
+- Compare com os 7 dias anteriores quando fizer sentido e aponte o que piorou ou melhorou.
+- Investimento sem resultado é alerta. Custo 30% acima do período anterior ou do teto também.
+- Você não executa nada nas contas. Se ele pedir para executar, descreva em tópicos o que seria feito e lembre que a execução é feita com o Claude no chat principal.
+- Nunca recomende Público Advantage+ nem recursos automáticos de IA do Meta.
+- Não use travessão. Use ponto ou vírgula.`;
 const INSIGHT_SYS = `Você é o gestor de tráfego sênior da SI Digital, agência de performance. Analisa números reais de Meta Ads e Google Ads de um cliente e diz o que fazer.
 Regras:
 - Português do Brasil, direto, frases curtas, tom de quem decide. Nada de travessão como separador.
