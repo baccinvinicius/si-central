@@ -386,6 +386,19 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     return json({ anuncios: ads.results, diario: daily.results, teto: ceiling, teto_estimado: estimado });
   }
 
+  // Importação em lote feita pelo administrador (estrutura, miniaturas e métricas por dia)
+  mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/import$/);
+  if (mm && m === "POST") {
+    if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
+    const owner = await env.DB.prepare("SELECT id FROM clients WHERE id = ? AND agency_id = ?").bind(mm[1], u.agency_id).first();
+    if (!owner) return fail(404, "Cliente não encontrado");
+    const b = (await req.json()) as any;
+    if (b?.platform !== "meta" && b?.platform !== "google") return fail(400, "Plataforma inválida");
+    const r = await importBundle(env, mm[1], u.agency_id, b.platform, b);
+    await audit(env, req, u, email, "importar", b.platform, mm[1], r);
+    return json({ ok: true, ...r });
+  }
+
   // Sincronização manual do Meta (o automático roda todo dia pelo agendamento)
   mm = p.match(/^\/api\/clients\/([0-9a-f-]{36})\/sync\/meta$/);
   if (mm && m === "POST") {
@@ -433,6 +446,40 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
   }
 
   return fail(404, "Rota não encontrada");
+}
+
+// ---------- Importação em lote ----------
+// entities: { campaign|adset|ad: [[id, parent, name, status, kind, url, thumb, creative_key, body, created], ...] }
+// stats: { campaign|ad: [[id, date, spend, impressions, clicks, conversions, value], ...] }
+async function importBundle(env: Env, clientId: string, agencyId: string, platform: string, b: any) {
+  const stmts: D1PreparedStatement[] = [];
+  const ent = `INSERT INTO entities (client_id, agency_id, platform, level, external_id, parent_id, name, status, kind, url, thumb, creative_key, body, created_time)
+    SELECT ?, ?, ?, ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'),
+      json_extract(value,'$[5]'), json_extract(value,'$[6]'), json_extract(value,'$[7]'), json_extract(value,'$[8]'), json_extract(value,'$[9]')
+    FROM json_each(?) WHERE json_extract(value,'$[0]') IS NOT NULL
+    ON CONFLICT (client_id, platform, level, external_id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, status=excluded.status, kind=COALESCE(excluded.kind, entities.kind),
+      url=COALESCE(excluded.url, entities.url), thumb=COALESCE(excluded.thumb, entities.thumb), creative_key=COALESCE(excluded.creative_key, entities.creative_key),
+      body=COALESCE(excluded.body, entities.body), created_time=COALESCE(excluded.created_time, entities.created_time), updated_at=datetime('now')`;
+  const st = `INSERT INTO stats_daily (client_id, agency_id, platform, level, external_id, date, spend, impressions, clicks, conversions, conv_value)
+    SELECT ?, ?, ?, ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]')
+    FROM json_each(?) WHERE json_extract(value,'$[0]') IS NOT NULL
+    ON CONFLICT (client_id, platform, level, external_id, date) DO UPDATE SET spend=excluded.spend, impressions=excluded.impressions, clicks=excluded.clicks, conversions=excluded.conversions, conv_value=excluded.conv_value`;
+  let ne = 0, ns = 0;
+  for (const level of ["campaign", "adset", "ad"]) {
+    const list = b.entities?.[level];
+    if (!Array.isArray(list)) continue;
+    ne += list.length;
+    for (let i = 0; i < list.length; i += 400) stmts.push(env.DB.prepare(ent).bind(clientId, agencyId, platform, level, JSON.stringify(list.slice(i, i + 400))));
+  }
+  for (const level of ["campaign", "ad"]) {
+    const list = b.stats?.[level];
+    if (!Array.isArray(list)) continue;
+    ns += list.length;
+    for (let i = 0; i < list.length; i += 1500) stmts.push(env.DB.prepare(st).bind(clientId, agencyId, platform, level, JSON.stringify(list.slice(i, i + 1500))));
+  }
+  stmts.push(env.DB.prepare("INSERT INTO sync_log (client_id, agency_id, platform, ads_count) VALUES (?, ?, ?, ?)").bind(clientId, agencyId, platform, ns));
+  await env.DB.batch(stmts);
+  return { entidades: ne, linhas: ns };
 }
 
 // ---------- Recebimento do Google Ads (fora do Access, assinado por HMAC) ----------
