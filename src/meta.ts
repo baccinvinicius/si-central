@@ -14,6 +14,11 @@ async function graph(env: MetaEnv, path: string, params: Record<string, string>)
   for (let page = 0; url && page < 20; page++) {
     const r = await fetch(url);
     const body = (await r.json()) as any;
+    // Conta grande: o Meta pede menos dados por página. Reduz o lote e tenta a mesma página de novo.
+    if (body?.error && /reduce the amount of data/i.test(body.error.message || "")) {
+      const nu: URL = new URL(url); const lim = Number(nu.searchParams.get("limit") || 25);
+      if (lim > 10) { nu.searchParams.set("limit", String(Math.floor(lim / 2))); url = nu.toString(); continue; }
+    }
     if (!r.ok || body.error) throw new Error(`Meta respondeu: ${body?.error?.message || r.status}`);
     out.push(...(body.data || []));
     url = body.paging?.next || null;
@@ -56,7 +61,7 @@ export async function syncMeta(env: MetaEnv, clientId: string, agencyId: string,
     const [camps, sets, ads] = await Promise.all([
       graph(env, `${act}/campaigns`, { fields: "id,name,effective_status,objective,created_time", limit: "500" }),
       graph(env, `${act}/adsets`, { fields: "id,name,campaign_id,effective_status,created_time", limit: "500" }),
-      graph(env, `${act}/ads`, { fields: "id,name,adset_id,effective_status,created_time,creative.thumbnail_width(480).thumbnail_height(480){id,thumbnail_url,image_url,image_hash,video_id,object_type,title,body,object_story_spec,asset_feed_spec}", limit: "300" }),
+      graph(env, `${act}/ads`, { fields: "id,name,adset_id,effective_status,created_time,creative.thumbnail_width(480).thumbnail_height(480){id,thumbnail_url,image_url,image_hash,video_id,object_type,title,body,object_story_spec,asset_feed_spec}", limit: "50" }),
     ]);
     push("campaign", camps.map((c) => [c.id, null, c.name, c.effective_status, c.objective, null, null, null, null, c.created_time?.slice(0, 10)]));
     push("adset", sets.map((s) => [s.id, s.campaign_id, s.name, s.effective_status, null, null, null, null, null, s.created_time?.slice(0, 10)]));
