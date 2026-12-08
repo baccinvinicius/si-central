@@ -406,7 +406,7 @@ async function drawIntel(view, focus) {
     const val = L.filter((x) => x.situacao === "validado"), rep = L.filter((x) => x.situacao === "reprovado");
     blocks.push(el("section", { class: "diag" }, el("h2", {}, "Meta: criativos testados e validados"),
       el("div", { class: "kpis" }, [["Testados", L.length], ["Validados", cnt("validado")], ["Em teste", cnt("em_teste")], ["Reprovados", cnt("reprovado")], ["Ativos agora", L.filter((x) => x.active).length]].map(([t, n]) => el("div", {}, el("b", {}, nf.format(n)), el("span", {}, t)))),
-      el("p", { class: "note" }, `Taxa de validação: ${L.length ? Math.round((cnt("validado") / L.length) * 100) : 0}%. Validado: 14 dias ou mais no ar, 3 resultados ou mais e custo dentro da referência.`),
+      el("p", { class: "note" }, `Taxa de validação: ${L.length ? Math.round((cnt("validado") / L.length) * 100) : 0}%. Validado: 10 dias ou mais com gasto, investimento de 3 vezes o teto, 5 resultados ou mais e custo dentro do teto.`),
       val.length ? el("div", { class: "grid-cr small" }, val.slice(0, 12).map((x) => creativeCard(x, "meta", crs.teto))) : el("p", { class: "dim" }, "Nenhum validado ainda.")));
     if (focus === "meta-criativos" && rep.length) blocks.push(el("section", { class: "diag" }, el("h2", {}, `Meta: ${rep.length} criativos reprovados`), el("p", { class: "note" }, "Gastaram duas vezes a referência e ficaram 30% acima do custo. Não repetir a mesma abordagem."), el("div", { class: "grid-cr small" }, rep.slice(0, 12).map((x) => creativeCard(x, "meta", crs.teto)))));
     dados.criativos = { testados: L.length, validados: cnt("validado"), em_teste: cnt("em_teste"), reprovados: cnt("reprovado"),
@@ -645,11 +645,12 @@ function thumbOf(x, plat) {
 }
 function textThumb(x) { return el("div", { class: "tthumb" }, el("span", {}, (x.name || x.body || "Anúncio").replace(/\{Keyword:([^}]*)\}/g, "$1"))); }
 function creativeCard(x, plat, teto) {
-  const cpa = x.conversions ? x.spend / x.conversions : null;
+  const lcpa = x.l_conv ? x.l_spend / x.l_conv : null, t = x.teto_criativo || teto;
   return el("button", { class: `cr ${x.situacao}`, type: "button", onclick: () => openCreative(x, plat) },
     el("div", { class: "thumb" }, thumbOf(x, plat), el("span", { class: `sit ${x.situacao}` }, SIT[x.situacao]), x.active ? el("span", { class: "live", title: "Ativo agora" }) : null),
     el("div", { class: "meta" },
-      el("div", { class: "nums" }, el("b", {}, brl(x.spend, 0)), el("span", {}, `${nf.format(Math.round(x.conversions))} res.`), el("span", { class: (x.teto_criativo || teto) && cpa > (x.teto_criativo || teto) ? "over" : "" }, cpa ? brl(cpa) : "sem resultado")),
+      el("div", { class: "nums" }, el("b", {}, brl(x.l_spend, 0)), el("span", {}, `${nf.format(Math.round(x.l_conv))} res.`), el("span", { class: t && lcpa > t ? "over" : "" }, lcpa ? brl(lcpa) : "sem resultado")),
+      el("div", { class: "where" }, `${x.ndays || 0} dias com gasto${x.spend > 0 ? `, ${brl(x.spend, 0)} no período` : ", sem gasto no período"}`),
       el("div", { class: "where" }, x.campaigns.length > 1 ? `${x.campaigns.length} campanhas, ${x.n_ads} anúncios` : (x.campaigns[0] || "Sem campanha"))));
 }
 
@@ -678,7 +679,7 @@ async function drawCreatives(view) {
   holder.append(insightBox(`Criativos do ${PLAT[state.crPlat]}`, () => ({ criativos: list.slice(0, 60).map((x) => ({ nome: x.name, texto: (x.body || "").slice(0, 200), formato: x.kind, situacao: SIT[x.situacao], ativo: !!x.active, dias_no_ar: x.days, investimento_periodo: +x.spend.toFixed(2), resultados_periodo: x.conversions, investimento_total: +x.l_spend.toFixed(2), resultados_total: x.l_conv, campanhas: x.campaigns })) })));
   holder.append(el("div", { class: "bar" }, seg,
     el("span", { class: "count" }, r.teto && !r.teto_estimado ? `Teto por resultado ${brl(r.teto)}` : "Teto por campanha (defina um teto na Ficha para fixar)")),
-    el("p", { class: "rule" }, "Validado: pelo menos 14 dias no ar, 3 resultados ou mais e custo dentro do teto. Reprovado: 7 dias ou mais, gastou duas vezes o teto e o custo ficou 30% acima dele. Sem teto na Ficha, a referência de cada criativo é o custo médio das campanhas onde ele rodou, mais 20%."),
+    el("p", { class: "rule" }, "Os números do card são do criativo inteiro (90 dias guardados). Validado: 10 dias ou mais com gasto, investiu pelo menos 3 vezes o teto, 5 resultados ou mais e custo dentro do teto. Reprovado: 5 dias ou mais com gasto, investiu 2 vezes o teto e o custo ficou 30% acima dele. O resto está em teste: ainda falta tempo, verba ou resultado para concluir. Sem teto na Ficha, a referência é o custo médio das campanhas onde ele rodou, mais 20%."),
     grid);
   fill();
 }

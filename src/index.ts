@@ -336,12 +336,17 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
       if (avg?.cpa) { ceiling = Math.round(avg.cpa * 1.2 * 100) / 100; estimado = true; }
     }
     // Teto do criativo: o da ficha; sem ele, o custo médio das campanhas onde o criativo rodou, com folga de 20%
-    const classify = (L: number, C: number, D: number, ref?: number | null) => {
+    // Validação olha as três coisas juntas: tempo rodando (dias com gasto), quanto já investiu e o resultado.
+    // Validado: 10 dias ou mais com gasto, investimento de pelo menos 3 vezes o teto (amostra suficiente),
+    //   5 resultados ou mais e custo por resultado dentro do teto.
+    // Reprovado: 5 dias ou mais com gasto, investiu 2 vezes o teto e o custo ficou 30% acima dele (ou nenhum resultado).
+    // O resto está em teste: pouco tempo, pouco investimento ou poucos resultados para concluir.
+    const classify = (L: number, C: number, N: number, ref?: number | null) => {
       const t = cli.cost_ceiling || (ref ? ref * 1.2 : ceiling);
       if (!t) return "sem_teto";
       const cpa = C > 0 ? L / C : null;
-      if (D >= 14 && C >= 3 && cpa !== null && cpa <= t) return "validado";
-      if (D >= 7 && L >= 2 * t && (cpa === null || cpa > 1.3 * t)) return "reprovado";
+      if (N >= 10 && L >= 3 * t && C >= 5 && cpa !== null && cpa <= t) return "validado";
+      if (N >= 5 && L >= 2 * t && (cpa === null || cpa > 1.3 * t)) return "reprovado";
       return "em_teste";
     };
     const statsCte = `WITH s AS (SELECT external_id,
@@ -354,13 +359,16 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
       cc AS (SELECT external_id cid, SUM(spend) / NULLIF(SUM(conversions), 0) ccpa FROM stats_daily WHERE client_id = ?1 AND platform = ?4 AND level = 'campaign' GROUP BY external_id)`;
 
     if (mm[2] === "creatives") {
-      const r = await env.DB.prepare(`${statsCte}
-        SELECT COALESCE(e.creative_key, e.external_id) k, MAX(e.kind) kind, MAX(e.body) body, MAX(e.name) name, MAX(e.url) url,
+      const r = await env.DB.prepare(`${statsCte},
+      nd AS (SELECT COALESCE(e.creative_key, e.external_id) k, COUNT(DISTINCT d.date) ndays FROM stats_daily d
+        JOIN entities e ON e.client_id = d.client_id AND e.platform = d.platform AND e.level = 'ad' AND e.external_id = d.external_id
+        WHERE d.client_id = ?1 AND d.platform = ?4 AND d.level = 'ad' AND d.spend > 0 GROUP BY 1)
+        SELECT (SELECT ndays FROM nd WHERE nd.k = COALESCE(e.creative_key, e.external_id)) ndays, COALESCE(e.creative_key, e.external_id) k, MAX(e.kind) kind, MAX(e.body) body, MAX(e.name) name, MAX(e.url) url,
           MAX(CASE WHEN e.thumb IS NOT NULL THEN 1 ELSE 0 END) has_thumb, MIN(e.created_time) created,
           COUNT(DISTINCT e.external_id) n_ads, MAX(CASE WHEN e.status IN ('ACTIVE','ENABLED') THEN 1 ELSE 0 END) active,
           json_group_array(DISTINCT c.name) campaigns, COUNT(DISTINCT g.external_id) n_sets,
           SUM(COALESCE(s.psp,0)) spend, SUM(COALESCE(s.pim,0)) impressions, SUM(COALESCE(s.pcl,0)) clicks, SUM(COALESCE(s.pcv,0)) conversions,
-          SUM(COALESCE(s.lsp,0)) l_spend, SUM(COALESCE(s.lcv,0)) l_conv, MAX(COALESCE(s.days,0)) days, MIN(s.first) first, MAX(s.last) last,
+          SUM(COALESCE(s.lsp,0)) l_spend, SUM(COALESCE(s.lcv,0)) l_conv, CAST(julianday(MAX(s.last)) - julianday(MIN(s.first)) AS INTEGER) + 1 days, MIN(s.first) first, MAX(s.last) last,
           SUM(COALESCE(s.lsp,0) * cc.ccpa) / NULLIF(SUM(CASE WHEN cc.ccpa IS NOT NULL THEN COALESCE(s.lsp,0) END), 0) ref_cpa
         FROM entities e
         LEFT JOIN s ON s.external_id = e.external_id
@@ -370,7 +378,7 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
         WHERE e.client_id = ?1 AND e.platform = ?4 AND e.level = 'ad'
         GROUP BY k HAVING l_spend > 0 OR active = 1
         ORDER BY spend DESC, l_spend DESC LIMIT 500`).bind(clientId, since, until, platform).all<any>();
-      const list = r.results.map((x) => ({ ...x, campaigns: JSON.parse(x.campaigns || "[]").filter(Boolean), situacao: classify(x.l_spend, x.l_conv, x.days, x.ref_cpa), teto_criativo: cli.cost_ceiling || (x.ref_cpa ? Math.round(x.ref_cpa * 120) / 100 : ceiling) }));
+      const list = r.results.map((x) => ({ ...x, campaigns: JSON.parse(x.campaigns || "[]").filter(Boolean), ndays: x.ndays || 0, situacao: classify(x.l_spend, x.l_conv, x.ndays || 0, x.ref_cpa), teto_criativo: cli.cost_ceiling || (x.ref_cpa ? Math.round(x.ref_cpa * 120) / 100 : ceiling) }));
       return json({ plataforma: platform, teto: ceiling, teto_estimado: estimado, criativos: list });
     }
 
