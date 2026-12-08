@@ -337,7 +337,7 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
     }
     // Teto do criativo: o da ficha; sem ele, o custo médio das campanhas onde o criativo rodou, com folga de 20%
     // Validação olha as três coisas juntas: tempo rodando (dias com gasto), quanto já investiu e o resultado.
-    // Validado: 10 dias ou mais com gasto, investimento de pelo menos 3 vezes o teto (amostra suficiente),
+    // Validado: 10 dias ou mais com gasto, investimento de pelo menos 3 vezes o teto e no mínimo R$ 150 (amostra suficiente),
     //   5 resultados ou mais e custo por resultado dentro do teto.
     // Reprovado: 5 dias ou mais com gasto, investiu 2 vezes o teto e o custo ficou 30% acima dele (ou nenhum resultado).
     // O resto está em teste: pouco tempo, pouco investimento ou poucos resultados para concluir.
@@ -345,8 +345,8 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
       const t = cli.cost_ceiling || (ref ? ref * 1.2 : ceiling);
       if (!t) return "sem_teto";
       const cpa = C > 0 ? L / C : null;
-      if (N >= 10 && L >= 3 * t && C >= 5 && cpa !== null && cpa <= t) return "validado";
-      if (N >= 5 && L >= 2 * t && (cpa === null || cpa > 1.3 * t)) return "reprovado";
+      if (N >= 10 && L >= Math.max(3 * t, 150) && C >= 5 && cpa !== null && cpa <= t) return "validado";
+      if (N >= 5 && L >= Math.max(2 * t, 50) && (cpa === null || cpa > 1.3 * t)) return "reprovado";
       return "em_teste";
     };
     const statsCte = `WITH s AS (SELECT external_id,
