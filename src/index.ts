@@ -497,6 +497,14 @@ async function api(req: Request, env: Env, u: User, email: string): Promise<Resp
   }
 
   // Conexões da agência: script único da MCC do Google e situação do Meta
+  // Andamento da carga do histórico e orçamento de gravações
+  if (p === "/api/agency/historico" && m === "GET") {
+    const [bf, wb, er] = await Promise.all([
+      env.DB.prepare("SELECT c.name, b.platform, b.oldest, b.inicio, b.done, b.updated_at FROM backfill b JOIN clients c ON c.id = b.client_id WHERE c.agency_id = ? ORDER BY c.name, b.platform").bind(u.agency_id).all(),
+      env.DB.prepare("SELECT day, units FROM write_budget ORDER BY day DESC LIMIT 5").all(),
+      env.DB.prepare("SELECT c.name, h.msg, h.at FROM hook_errors h JOIN clients c ON c.id = h.client_id WHERE c.agency_id = ? AND h.at >= datetime('now','-2 days') ORDER BY h.at DESC LIMIT 30").bind(u.agency_id).all()]);
+    return json({ backfill: bf.results, orcamento: wb.results, erros: er.results });
+  }
   if (p === "/api/agency/connections") {
     if (u.role !== "admin_geral" && u.role !== "admin_agencia") return fail(403, "Sem permissão");
     if (m === "GET") {
